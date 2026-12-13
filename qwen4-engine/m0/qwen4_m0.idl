@@ -1,0 +1,51 @@
+#ifndef QWEN4_M0_IDL
+#define QWEN4_M0_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface qwen4_m0 : remote_handle64 {
+    AEEResult init_burst(
+        rout uint32 n_threads,
+        rout uint32 n_hvx,
+        rout uint64 vtcm_total,
+        rout uint64 vtcm_avail,
+        rout uint64 vtcm_usable,
+        rout uint64 vtcm_ptr_lo);
+
+    AEEResult map_ext(in uint32 fd, in uint64 size, in uint32 extended, rout uint64 dsp_va);
+    AEEResult unmap_ext(in uint64 dsp_va, in uint64 size, in uint32 extended);
+
+    AEEResult bench_dma(
+        in uint64 dsp_va,
+        in uint64 buf_size,
+        in uint32 chunk_bytes,
+        in uint32 iters,
+        in uint32 n_threads,
+        rout uint64 time_us,
+        rout uint64 pcycles,
+        rout uint32 pmu0,
+        rout uint32 pmu1,
+        rout uint32 pmu2,
+        rout uint32 pmu3,
+        rout uint32 checksum);
+
+    AEEResult bench_hvx(
+        in uint32 n_threads,
+        in uint32 vecs_per_thread,
+        in uint32 iters,
+        rout uint64 time_us,
+        rout uint64 pcycles,
+        rout uint32 checksum);
+
+    AEEResult bench_hmx(
+        in uint32 n_k_tiles,
+        in uint32 iters,
+        rout uint64 time_us,
+        rout uint64 pcycles,
+        rout uint32 checksum);
+
+    AEEResult shutdown();
+};
+
+#endif

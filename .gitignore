@@ -6,6 +6,7 @@
 /runtime/
 /apks/
 /ref-src/
+/qwen4-engine/m2/inc/
 **/build/
 **/sdk_incs/
 .vscode/
@@ -14,6 +15,7 @@
 # Model weights, archives, and compiled binaries
 *.gguf
 *.q4hex
+*.q4df2
 *.bin
 *.safetensors
 *.onnx

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Precision rounded Hexagon (Hexagon v81 NPU) -->
+    <path
+        android:pathData="M51.0,31.75 Q54,30 57.0,31.75 L71.8,40.25 Q74.8,42 74.8,45.5 L74.8,62.5 Q74.8,66 71.8,67.75 L57.0,76.25 Q54,78 51.0,76.25 L36.2,67.75 Q33.2,66 33.2,62.5 L33.2,45.5 Q33.2,42 36.2,40.25 Z"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineJoin="round" />
+    <!-- Centered 4-point Qwen4 Neural Spark -->
+    <path
+        android:pathData="M54,39.5 C54.7,48.4 59.6,53.3 68.5,54 C59.6,54.7 54.7,59.6 54,68.5 C53.3,59.6 48.4,54.7 39.5,54 C48.4,53.3 53.3,48.4 54,39.5 Z"
+        android:fillColor="#FFFFFF" />
+</vector>
