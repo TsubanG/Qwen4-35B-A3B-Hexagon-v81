@@ -1849,7 +1849,7 @@ public class MainActivity extends Activity {
                         if (engPp > 0.1) am.prefillTps = engPp;
                         if (engPredN > 0) am.predN = engPredN;
                         if (rToks > 0) am.thinkToks = rToks;
-                        am.stopFlags = sFlags;
+                        am.stopFlags |= sFlags;
                         am.thinkForced = (sFlags & ChatStore.FLAG_THINK_FORCED) != 0;
                         int exactAnsToks = Math.max(0, engPredN - rToks);
                         if (exactAnsToks > 0) {

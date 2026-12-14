@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -17,8 +18,11 @@ import android.text.style.StrikethroughSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -80,9 +84,14 @@ public final class NativeMarkdownView extends LinearLayout {
     private String lastAnswerText = "";
     private int lastHeaderColor = 0;
 
-    // Answer section + live incremental Markdown block slots + post-gen anomaly alert card
+    // Answer section + live incremental Markdown block slots + non-blocking loop warning + alert card
     private LinearLayout answerContainer;
     private TextView placeholderText;
+    private TextView answerWarnText;
+    private String lastAnswerWarn = "";
+    private String boundMsgId = null;
+    private boolean liveThinkLoopSeen = false;
+    private boolean liveAnswerLoopSeen = false;
     private final List<BlockSlot> blockSlots = new ArrayList<>();
     private boolean blocksFinalizedSelectable = false;
     private LinearLayout alertBox;
@@ -115,6 +124,61 @@ public final class NativeMarkdownView extends LinearLayout {
         View bottomPreviewBar;
         final String[] codeHolder = new String[]{""};
         final String[] langHolder = new String[]{""};
+        TableLayout tableLayout;
+        int tableCols;
+        final List<TableRow> tableRows = new ArrayList<>();
+        final List<View> tableDividers = new ArrayList<>();
+        final List<String[]> tableCellRaw = new ArrayList<>();
+        final List<TextView[]> tableCellViews = new ArrayList<>();
+    }
+
+    /** HorizontalScrollView that cooperates cleanly with outer vertical ChatScrollView during 120Hz live streaming. */
+    private static final class NestedHorizontalScrollView extends HorizontalScrollView {
+        private final int touchSlop;
+        private final boolean liveMode;
+        private float downRawX, downRawY;
+        private boolean decided = false;
+
+        NestedHorizontalScrollView(Context ctx, boolean liveMode) {
+            super(ctx);
+            this.liveMode = liveMode;
+            this.touchSlop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+        }
+
+        @Override
+        public boolean requestChildRectangleOnScreen(View child, Rect rectangle, boolean immediate) {
+            if (liveMode) return false;
+            return super.requestChildRectangleOnScreen(child, rectangle, immediate);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            int act = ev.getActionMasked();
+            ViewParent parent = getParent();
+            if (act == MotionEvent.ACTION_DOWN) {
+                downRawX = ev.getRawX();
+                downRawY = ev.getRawY();
+                decided = false;
+                if (parent != null && (canScrollHorizontally(-1) || canScrollHorizontally(1))) {
+                    parent.requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (act == MotionEvent.ACTION_MOVE && !decided) {
+                float dx = Math.abs(ev.getRawX() - downRawX);
+                float dy = Math.abs(ev.getRawY() - downRawY);
+                if (dx > touchSlop || dy > touchSlop) {
+                    decided = true;
+                    if (parent != null) {
+                        parent.requestDisallowInterceptTouchEvent(!(dy > dx * 1.25f));
+                    }
+                }
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                decided = false;
+                if (parent != null) {
+                    parent.requestDisallowInterceptTouchEvent(false);
+                }
+            }
+            return super.dispatchTouchEvent(ev);
+        }
     }
 
     private static final Set<String> CODE_KEYWORDS = new HashSet<>(Arrays.asList(
@@ -316,9 +380,21 @@ public final class NativeMarkdownView extends LinearLayout {
 
     private void ensureAnswerContainer() {
         if (answerContainer != null) return;
-        answerContainer = new LinearLayout(getContext());
+        Context ctx = getContext();
+        answerContainer = new LinearLayout(ctx);
         answerContainer.setOrientation(VERTICAL);
         addView(answerContainer, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        answerWarnText = new TextView(ctx);
+        answerWarnText.setTextColor(pal.statusLoading);
+        answerWarnText.setTextSize(12f);
+        answerWarnText.setLineSpacing(dp(2), 1f);
+        answerWarnText.setPadding(dp(11), dp(7), dp(11), dp(7));
+        answerWarnText.setBackground(rounded(pal.surfacePill, pal.statusLoading, dp(1), 10));
+        answerWarnText.setVisibility(GONE);
+        LayoutParams awLp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        awLp.topMargin = dp(8);
+        addView(answerWarnText, awLp);
     }
 
     private void bindAlertCard(ChatStore.Message m, boolean hasThink, boolean thinkDone) {
@@ -328,7 +404,8 @@ public final class NativeMarkdownView extends LinearLayout {
         }
         int flags = m.stopFlags;
         boolean unclosed   = hasThink && !thinkDone;
-        boolean loopAbort  = (flags & ChatStore.FLAG_LOOP_ABORTED) != 0;
+        boolean thinkLoop  = (flags & (ChatStore.FLAG_THINK_LOOP_CLOSED | ChatStore.FLAG_LOOP_ABORTED)) != 0;
+        boolean loopSeen   = (flags & ChatStore.FLAG_LOOP_ABORTED) != 0;
         boolean hitCtx     = (flags & ChatStore.FLAG_HIT_CTX_LIMIT) != 0;
         boolean hitMax     = (flags & ChatStore.FLAG_HIT_MAX_TOKENS) != 0;
 
@@ -340,8 +417,21 @@ public final class NativeMarkdownView extends LinearLayout {
         boolean offerNewChat = false;
 
         if (unclosed) {
-            if (loopAbort) {
-                msg = "检测到思考过程陷入重复循环，已自动中止，未闭合内容保留在上方思考区。";
+            if (thinkLoop && hitCtx) {
+                msg = "思考过程中检测到疑似重复循环（未中断生成），最终达到本地 4096 上下文上限，未闭合内容保留在上方思考区。";
+                offerNewChat = true;
+                offerLowerBudget = (m.budget != 0);
+                offerParams = true;
+            } else if (thinkLoop && hitMax) {
+                msg = "思考过程中检测到疑似重复循环（未中断生成），最终达到最大输出长度（Max Tokens），未闭合内容保留在上方思考区。";
+                offerLowerBudget = (m.budget != 0);
+                offerParams = true;
+            } else if (thinkLoop && m.userStopped) {
+                msg = "思考过程中检测到疑似重复循环（已手动停止），未闭合内容保留在上方思考区。";
+                offerLowerBudget = (m.budget != 0);
+                offerParams = true;
+            } else if (thinkLoop) {
+                msg = "思考过程中检测到疑似重复循环（未中断生成），未闭合内容保留在上方思考区。";
                 offerLowerBudget = (m.budget != 0);
                 offerParams = true;
             } else if (hitCtx) {
@@ -360,8 +450,17 @@ public final class NativeMarkdownView extends LinearLayout {
                 offerLowerBudget = (m.budget != 0);
                 offerParams = true;
             }
-        } else if (loopAbort) {
-            msg = "检测到输出陷入重复循环，已自动停止。建议重新生成或调整采样参数。";
+        } else if (loopSeen) {
+            if (hitCtx) {
+                msg = "输出过程中检测到疑似重复循环（未中断生成），并已达到本地 4096 上下文上限。建议新建对话或调整采样参数。";
+                offerNewChat = true;
+            } else if (hitMax) {
+                msg = "输出过程中检测到疑似重复循环（未中断生成），并已达到当前 Max Tokens 上限。建议重新生成或调整采样参数。";
+            } else if (m.userStopped) {
+                msg = "输出过程中检测到疑似重复循环（已手动停止）。可重新生成或调整采样参数。";
+            } else {
+                msg = "输出过程中检测到疑似重复循环（未中断生成）。如结果受影响可重新生成或调整采样参数。";
+            }
             offerRetrySame = true;
             offerParams = true;
         } else if (hitCtx) {
@@ -434,6 +533,13 @@ public final class NativeMarkdownView extends LinearLayout {
      * When isLive == false: renders full structured Markdown (headings, lists, tables, code blocks + Copy).
      */
     public void bind(ChatStore.Message m, boolean isLive) {
+        if (boundMsgId == null || !boundMsgId.equals(m.id)) {
+            boundMsgId = m.id;
+            liveThinkLoopSeen = false;
+            liveAnswerLoopSeen = false;
+            lastAnswerWarn = "";
+        }
+
         // 1. Live Prefill Status & Speed Readout (visible while engine is prefilling prompt tokens!)
         if (isLive && m.inPrefill) {
             ensurePrefillSection();
@@ -513,10 +619,12 @@ public final class NativeMarkdownView extends LinearLayout {
                 if (thinkTps > 0.1) {
                     hdr.append(String.format(Locale.US, " · %.1f tok/s", thinkTps));
                 }
-                if (loopClosed) {
-                    hdr.append("（检测到循环已收束）");
+                if (budgetClosed && loopClosed) {
+                    hdr.append("（达预设上限 · 曾检测到重复）");
                 } else if (budgetClosed) {
                     hdr.append("（达预设上限）");
+                } else if (loopClosed) {
+                    hdr.append("（曾检测到重复）");
                 }
             }
             String hdrStr = hdr.toString();
@@ -530,7 +638,8 @@ public final class NativeMarkdownView extends LinearLayout {
                 thinkHeaderText.setTextColor(hdrColor);
             }
 
-            if (!thinkText.equals(lastThinkText)) {
+            boolean thinkChanged = !thinkText.equals(lastThinkText);
+            if (thinkChanged) {
                 if (isLive && !lastThinkText.isEmpty() && thinkText.startsWith(lastThinkText)) {
                     thinkBodyText.append(thinkText.substring(lastThinkText.length()));
                 } else {
@@ -542,8 +651,12 @@ public final class NativeMarkdownView extends LinearLayout {
             // Live anomaly hint inside thinking area (non-blocking)
             String liveWarn = "";
             if (!thinkDone && isLive) {
-                if (ChatStore.detectLiveLoopHint(thinkText)) {
-                    liveWarn = "提示：思考疑似出现重复内容，引擎将自动检测收束，也可随时点击停止。";
+                if (!liveThinkLoopSeen && thinkChanged && ChatStore.detectLiveLoopHint(thinkText)) {
+                    liveThinkLoopSeen = true;
+                    m.stopFlags |= ChatStore.FLAG_THINK_LOOP_CLOSED;
+                }
+                if (liveThinkLoopSeen) {
+                    liveWarn = "提示：思考疑似陷入重复循环，仍在继续生成，可随时点击停止。";
                 } else if (overBudgetLive) {
                     liveWarn = "提示：思考已超出预设上限但尚未闭合，继续保留在思考区输出…";
                 } else if (m.budget < 0 && m.thinkToks >= 1536) {
@@ -569,6 +682,7 @@ public final class NativeMarkdownView extends LinearLayout {
         }
 
         ensureAnswerContainer();
+        boolean ansChanged = !answerText.equals(lastAnswerText);
         if (!answerText.isEmpty()) {
             if (placeholderText != null && placeholderText.getVisibility() != GONE) {
                 placeholderText.setVisibility(GONE);
@@ -576,11 +690,15 @@ public final class NativeMarkdownView extends LinearLayout {
             if (isLive) {
                 blocksFinalizedSelectable = false;
                 if (alertBox != null) { removeView(alertBox); alertBox = null; }
-                if (!answerText.equals(lastAnswerText)) {
+                if (ansChanged) {
                     lastAnswerText = answerText;
                     syncMarkdownBlocks(parseMarkdownBlocks(answerText), false);
                 }
-            } else if (!blocksFinalizedSelectable || !answerText.equals(lastAnswerText)) {
+                if (!liveAnswerLoopSeen && ansChanged && ChatStore.detectLiveLoopHint(answerText)) {
+                    liveAnswerLoopSeen = true;
+                    m.stopFlags |= ChatStore.FLAG_LOOP_ABORTED;
+                }
+            } else if (!blocksFinalizedSelectable || ansChanged) {
                 blocksFinalizedSelectable = true;
                 lastAnswerText = answerText;
                 // Rebuild once cleanly with selectable = true when finished
@@ -616,6 +734,20 @@ public final class NativeMarkdownView extends LinearLayout {
                 placeholderText = null;
             }
             lastAnswerText = "";
+        }
+
+        String liveAnsWarn = (isLive && !answerText.isEmpty() && liveAnswerLoopSeen)
+                ? "提示：检测到输出疑似陷入重复循环，仍在继续生成，可随时点击停止。"
+                : "";
+        if (!liveAnsWarn.equals(lastAnswerWarn)
+                || (liveAnsWarn.isEmpty() && answerWarnText.getVisibility() != GONE)) {
+            lastAnswerWarn = liveAnsWarn;
+            if (liveAnsWarn.isEmpty()) {
+                answerWarnText.setVisibility(GONE);
+            } else {
+                answerWarnText.setText(liveAnsWarn);
+                answerWarnText.setVisibility(VISIBLE);
+            }
         }
 
         if (!isLive) {
@@ -677,7 +809,12 @@ public final class NativeMarkdownView extends LinearLayout {
                         slot.bodyTv.setText(formatInline(blk.text));
                         continue;
                     }
-                    // Table or list changed -> replace just this single slot view cleanly
+                    if (blk.type == BLK_TABLE && slot.tableLayout != null) {
+                        slot.raw = blk.raw;
+                        populateTableLayout(slot, blk.rows, selectable);
+                        continue;
+                    }
+                    // List changed -> replace just this single slot view cleanly
                     BlockSlot rebuilt = buildBlockSlot(blk, i > 0, selectable);
                     int childIdx = answerContainer.indexOfChild(slot.root);
                     if (childIdx >= 0) {
@@ -983,7 +1120,7 @@ public final class NativeMarkdownView extends LinearLayout {
             hdr.addView(cpBtn);
             box.addView(hdr);
 
-            HorizontalScrollView hsv = new HorizontalScrollView(ctx);
+            NestedHorizontalScrollView hsv = new NestedHorizontalScrollView(ctx, !selectable);
             hsv.setHorizontalScrollBarEnabled(false);
             if (!selectable) {
                 hsv.setFocusable(false);
@@ -1061,12 +1198,24 @@ public final class NativeMarkdownView extends LinearLayout {
         }
 
         if (blk.type == BLK_TABLE) {
-            HorizontalScrollView hsv = buildTableView(blk.rows, selectable);
+            NestedHorizontalScrollView hsv = new NestedHorizontalScrollView(ctx, !selectable);
+            hsv.setBackground(rounded(pal.surfaceCode, pal.divider, dp(1), 10));
+            hsv.setHorizontalScrollBarEnabled(true);
+            hsv.setScrollbarFadingEnabled(true);
+            if (!selectable) {
+                hsv.setFocusable(false);
+                hsv.setFocusableInTouchMode(false);
+            }
+            TableLayout tbl = new TableLayout(ctx);
+            hsv.addView(tbl);
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = dp(4);
             lp.bottomMargin = dp(10);
             hsv.setLayoutParams(lp);
             slot.root = hsv;
+            slot.tableLayout = tbl;
+            slot.tableCols = 0;
+            populateTableLayout(slot, blk.rows, selectable);
             return slot;
         }
 
@@ -1185,46 +1334,87 @@ public final class NativeMarkdownView extends LinearLayout {
         list.addView(row, rLp);
     }
 
-    private HorizontalScrollView buildTableView(List<String[]> rows, boolean selectable) {
-        Context ctx = getContext();
-        HorizontalScrollView hsv = new HorizontalScrollView(ctx);
-        hsv.setBackground(rounded(pal.surfaceCode, pal.divider, dp(1), 10));
-        hsv.setHorizontalScrollBarEnabled(false);
+    private TextView createTableCell(Context ctx, boolean isHeader, boolean selectable) {
+        TextView tv = new TextView(ctx);
+        tv.setTextColor(pal.textPrimary);
+        tv.setTextSize(13f);
+        if (isHeader) tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding(dp(11), dp(8), dp(11), dp(8));
+        tv.setTextIsSelectable(selectable);
         if (!selectable) {
-            hsv.setFocusable(false);
-            hsv.setFocusableInTouchMode(false);
+            tv.setFocusable(false);
+            tv.setFocusableInTouchMode(false);
         }
-        if (rows == null || rows.isEmpty()) return hsv;
+        return tv;
+    }
 
-        TableLayout tbl = new TableLayout(ctx);
+    /**
+     * Incrementally updates TableLayout rows & cells in-place while preserving the outer
+     * NestedHorizontalScrollView and user horizontal scrollX across streaming tokens.
+     */
+    private void populateTableLayout(BlockSlot slot, List<String[]> rows, boolean selectable) {
+        if (slot.tableLayout == null || rows == null || rows.isEmpty()) return;
         int cols = rows.get(0).length;
-        for (int r = 0; r < rows.size(); r++) {
-            TableRow tr = new TableRow(ctx);
-            if (r == 0) tr.setBackgroundColor(pal.codeHeader);
-            String[] cells = rows.get(r);
-            for (int c = 0; c < cols; c++) {
-                TextView tv = new TextView(ctx);
-                tv.setText(formatInline(c < cells.length ? cells[c] : ""));
-                tv.setTextColor(pal.textPrimary);
-                tv.setTextSize(13f);
-                if (r == 0) tv.setTypeface(null, Typeface.BOLD);
-                tv.setPadding(dp(11), dp(8), dp(11), dp(8));
-                tv.setTextIsSelectable(selectable);
-                if (!selectable) {
-                    tv.setFocusable(false);
-                    tv.setFocusableInTouchMode(false);
-                }
-                tr.addView(tv);
+        if (cols <= 0) return;
+
+        if (slot.tableCols != cols) {
+            slot.tableLayout.removeAllViews();
+            slot.tableRows.clear();
+            slot.tableDividers.clear();
+            slot.tableCellRaw.clear();
+            slot.tableCellViews.clear();
+            slot.tableCols = cols;
+        }
+
+        while (slot.tableRows.size() > rows.size()) {
+            int last = slot.tableRows.size() - 1;
+            slot.tableLayout.removeView(slot.tableRows.remove(last));
+            if (!slot.tableDividers.isEmpty()) {
+                slot.tableLayout.removeView(slot.tableDividers.remove(slot.tableDividers.size() - 1));
             }
-            tbl.addView(tr);
-            if (r < rows.size() - 1) {
-                View sep = new View(ctx);
-                sep.setBackgroundColor(pal.divider);
-                tbl.addView(sep, new TableLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+            slot.tableCellRaw.remove(last);
+            slot.tableCellViews.remove(last);
+        }
+
+        Context ctx = getContext();
+        int existing = slot.tableRows.size();
+        for (int r = 0; r < rows.size(); r++) {
+            String[] cells = rows.get(r);
+            if (r < existing) {
+                String[] prevRaw = slot.tableCellRaw.get(r);
+                TextView[] prevViews = slot.tableCellViews.get(r);
+                for (int c = 0; c < cols; c++) {
+                    String val = c < cells.length ? cells[c] : "";
+                    if (!val.equals(prevRaw[c])) {
+                        prevRaw[c] = val;
+                        prevViews[c].setText(formatInline(val));
+                    }
+                }
+            } else {
+                if (r > 0) {
+                    View sep = new View(ctx);
+                    sep.setBackgroundColor(pal.divider);
+                    slot.tableLayout.addView(sep, new TableLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                    slot.tableDividers.add(sep);
+                }
+                TableRow tr = new TableRow(ctx);
+                if (r == 0) tr.setBackgroundColor(pal.codeHeader);
+                String[] rawArr = new String[cols];
+                TextView[] tvArr = new TextView[cols];
+                for (int c = 0; c < cols; c++) {
+                    String val = c < cells.length ? cells[c] : "";
+                    TextView tv = createTableCell(ctx, r == 0, selectable);
+                    tv.setText(formatInline(val));
+                    tr.addView(tv);
+                    rawArr[c] = val;
+                    tvArr[c] = tv;
+                }
+                slot.tableLayout.addView(tr);
+                slot.tableRows.add(tr);
+                slot.tableCellRaw.add(rawArr);
+                slot.tableCellViews.add(tvArr);
             }
         }
-        hsv.addView(tbl);
-        return hsv;
     }
 
     /** Ultra-fast single-pass O(n) syntax highlighter for fenced code blocks (zero regex, <0.2ms). */

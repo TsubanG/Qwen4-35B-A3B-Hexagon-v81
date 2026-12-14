@@ -299,22 +299,54 @@ public final class ChatStore {
         return new String[]{"1", inThink ? "0" : "1", thStr, ansStr};
     }
 
-    /** Fast tail repetition check for live streaming early-warning banner (zero false positives on normal text). */
+    private static boolean isTrivialRepeatUnit(String s, int start, int len) {
+        for (int i = 0; i < len; i++) {
+            char ch = s.charAt(start + i);
+            if (!Character.isWhitespace(ch)
+                    && ch != '-' && ch != '=' && ch != '_' && ch != '*'
+                    && ch != '#' && ch != '|' && ch != '.' && ch != '`') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Fast tail repetition check for live streaming early-warning banner (low false positives, catches mutating loops). */
     public static boolean detectLiveLoopHint(String text) {
-        if (text == null || text.length() < 96) return false;
+        if (text == null || text.length() < 25) return false;
         int len = text.length();
-        int scan = Math.min(len, 420);
+        int scan = Math.min(len, 640);
         String tail = text.substring(len - scan);
         int tl = tail.length();
-        for (int p = 14; p <= Math.min(96, tl / 3); p++) {
-            boolean match = true;
-            for (int k = 0; k < p * 2; k++) {
-                if (tail.charAt(tl - 1 - k) != tail.charAt(tl - 1 - k - p)) {
-                    match = false;
-                    break;
+        int maxP = Math.min(180, tl / 3);
+        for (int p = 1; p <= maxP; p++) {
+            int maxM = Math.min(tl - p, 384);
+            int m = 0;
+            while (m < maxM && tail.charAt(tl - 1 - m) == tail.charAt(tl - 1 - m - p)) {
+                m++;
+            }
+            boolean hit = (p == 1 && m >= 24)
+                    || (p >= 2 && p <= 6 && m >= 28 && m >= p * 4)
+                    || (p >= 7 && m >= p * 2 && m >= 24);
+            if (hit && !isTrivialRepeatUnit(tail, tl - p, p)) {
+                return true;
+            }
+        }
+        if (tl >= 120) {
+            int wStart = tl - Math.min(tl, 520);
+            for (int off = 0; off <= 24; off += 12) {
+                int nStart = tl - 24 - off;
+                if (nStart < wStart) break;
+                if (isTrivialRepeatUnit(tail, nStart, 24)) continue;
+                String needle = tail.substring(nStart, nStart + 24);
+                int hits = 0;
+                int pos = wStart;
+                while ((pos = tail.indexOf(needle, pos)) >= 0) {
+                    hits++;
+                    if (hits >= 4) return true;
+                    pos += 24;
                 }
             }
-            if (match) return true;
         }
         return false;
     }

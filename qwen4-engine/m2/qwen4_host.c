@@ -839,8 +839,8 @@ typedef struct {
 
 // Stop/anomaly diagnostic bitmask passed in timings callback
 #define Q4_FLAG_THINK_FORCED      1
-#define Q4_FLAG_THINK_LOOP_CLOSED 2
-#define Q4_FLAG_LOOP_ABORTED      4
+#define Q4_FLAG_THINK_LOOP_CLOSED 2 // advisory: repetition detected while in thinking (non-blocking)
+#define Q4_FLAG_LOOP_ABORTED      4 // advisory: repetition detected while in answer (non-blocking)
 #define Q4_FLAG_HIT_MAX_TOKENS    8
 #define Q4_FLAG_HIT_CTX_LIMIT     16
 #define Q4_FLAG_UNCLOSED_THINK    32
@@ -1579,13 +1579,13 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
         } \
     } while (0)
 
+    // Non-blocking loop detector: record advisory flag only — never abort generation or
+    // prematurely close thinking (reasoning_budget still controls thinking budget cleanly).
     #define D_CHECK_LOOP() do { \
-        if (!stopped && !e->stop_flag && !e->gen_abort && pen_detect_loop(pen, loop_base)) { \
-            if (in_think && !(stop_flags & (Q4_FLAG_THINK_FORCED | Q4_FLAG_THINK_LOOP_CLOSED))) { \
-                D_FORCE_CLOSE(Q4_FLAG_THINK_LOOP_CLOSED); \
-            } else { \
-                stop_flags |= Q4_FLAG_LOOP_ABORTED; \
-                stopped = 1; \
+        if (!stopped && !e->stop_flag && !e->gen_abort) { \
+            int _lflag = in_think ? Q4_FLAG_THINK_LOOP_CLOSED : Q4_FLAG_LOOP_ABORTED; \
+            if (!(stop_flags & _lflag) && pen_detect_loop(pen, loop_base)) { \
+                stop_flags |= _lflag; \
             } \
         } \
     } while (0)
@@ -1780,7 +1780,7 @@ static void cli_timings_cb(int prompt_n, double prompt_ms, double pp_s,
                            int pred_n, double pred_ms, double tg_s,
                            int think_toks, int stop_flags, void * ctx) {
     (void)ctx;
-    int forced = (stop_flags & (Q4_FLAG_THINK_FORCED | Q4_FLAG_THINK_LOOP_CLOSED)) != 0;
+    int forced = (stop_flags & Q4_FLAG_THINK_FORCED) != 0;
     printf("\n\n=== M3 HEXAGON v81 DIRECT TELEMETRY ===\n");
     printf("Prefill: %d tok in %.1f ms (%.2f tok/s)\n", prompt_n, prompt_ms, pp_s);
     printf("Decode:  %d tok in %.1f ms => %.2f tok/s | reasoning_tokens=%d reasoning_forced=%s stop_flags=0x%x\n",
