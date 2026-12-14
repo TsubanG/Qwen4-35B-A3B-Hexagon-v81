@@ -315,12 +315,12 @@ public final class ChatStore {
     public static boolean detectLiveLoopHint(String text) {
         if (text == null || text.length() < 25) return false;
         int len = text.length();
-        int scan = Math.min(len, 640);
+        int scan = Math.min(len, 1400);
         String tail = text.substring(len - scan);
         int tl = tail.length();
-        int maxP = Math.min(180, tl / 3);
+        int maxP = Math.min(450, tl / 3);
         for (int p = 1; p <= maxP; p++) {
-            int maxM = Math.min(tl - p, 384);
+            int maxM = Math.min(tl - p, 900);
             int m = 0;
             while (m < maxM && tail.charAt(tl - 1 - m) == tail.charAt(tl - 1 - m - p)) {
                 m++;
