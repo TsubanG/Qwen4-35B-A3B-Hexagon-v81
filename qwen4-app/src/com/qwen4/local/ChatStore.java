@@ -27,11 +27,11 @@ public final class ChatStore {
     public static final String[] BUDGET_NAMES  = {"关闭", "轻度", "标准", "深度", "无限"};
     public static final String[] BUDGET_EFFORTS = {"off", "low", "low", "high", "xhigh"};
     public static final String[] BUDGET_DESCS  = {
-            "effort=off · 直接作答 · 官方 T=0.70 / P=0.80 / K=20 / Pres=1.50",
-            "effort=low · 轻度思考 (256) · 官方 T=1.00 / P=0.95 / K=20 / Pres=0.00",
-            "effort=low · 标准平衡 (512) · 官方 T=1.00 / P=0.95 / K=20 / Pres=0.00",
-            "effort=high · 深入推导 (1536) · 官方 T=1.00 / P=0.95 / K=20 / Pres=0.00",
-            "effort=xhigh · 完整自主思考 (-1) · 官方 T=1.00 / P=0.95 / K=20 / Pres=0.00"
+            "effort=off · 直接作答 · T=0.70 / P=0.80 / MinP=0.05 / K=20 / Pres=1.50 / DRY=0.80",
+            "effort=low · 轻度思考 (256) · T=1.00 / P=0.95 / MinP=0.05 / K=20 / Pres=0.60 / DRY=0.80",
+            "effort=low · 标准平衡 (512) · T=1.00 / P=0.95 / MinP=0.05 / K=20 / Pres=0.60 / DRY=0.80",
+            "effort=high · 深入推导 (1536) · T=1.00 / P=0.95 / MinP=0.05 / K=20 / Pres=0.60 / DRY=0.80",
+            "effort=xhigh · 完整自主思考 (-1) · T=1.00 / P=0.95 / MinP=0.05 / K=20 / Pres=0.60 / DRY=0.80"
     };
 
     // Stop / anomaly bitmask matching qwen4_host.c Q4_FLAG_*
@@ -66,11 +66,14 @@ public final class ChatStore {
         public float temperature = 1.00f;
         public float topP = 0.95f;
         public int topK = 20;
+        public float minP = 0.05f;
         public float presencePenalty = 0.60f;
+        public float frequencyPenalty = 0.00f;
         public float repeatPenalty = 1.00f;
+        public float dryMultiplier = 0.80f;
         public int maxTokens = 2048;
         public boolean customSampling = false;
-        public int recipeVer = 3;
+        public int recipeVer = 4;
         public int themeMode = 0; // 0=Auto, 1=Light, 2=Dark
 
         public void resetDefaults() {
@@ -80,31 +83,37 @@ public final class ChatStore {
 
         /**
          * Apply official Qwen4-35B-A3B sampling recipe for the given thinking depth
-         * (with Thinking-ON Presence=0.60 default to suppress DeltaNet/2-bit repetition loops):
-         * - Thinking OFF (off):             T=0.70, Top-P=0.80, Top-K=20, Pres=1.50, Rep=1.00, Max=2048
-         * - Thinking ON (low/high/xhigh):   T=1.00, Top-P=0.95, Top-K=20, Pres=0.60, Rep=1.00, Max=2048..3584
+         * (with MinP=0.05 + DRY=0.80 + Thinking-ON Presence=0.60 to prevent tail drift & multi-line loops):
+         * - Thinking OFF (off):             T=0.70, Top-P=0.80, Min-P=0.05, Top-K=20, Pres=1.50, Freq=0.00, Rep=1.00, DRY=0.80, Max=2048
+         * - Thinking ON (low/high/xhigh):   T=1.00, Top-P=0.95, Min-P=0.05, Top-K=20, Pres=0.60, Freq=0.00, Rep=1.00, DRY=0.80, Max=2048..3584
          */
         public void applyOfficialRecipe(int newBudget) {
             this.reasoningBudget = newBudget;
             if (newBudget == 0) {
-                this.temperature     = 0.70f;
-                this.topP            = 0.80f;
-                this.topK            = 20;
-                this.presencePenalty = 1.50f;
-                this.repeatPenalty   = 1.00f;
-                this.maxTokens       = 2048;
+                this.temperature      = 0.70f;
+                this.topP             = 0.80f;
+                this.topK             = 20;
+                this.minP             = 0.05f;
+                this.presencePenalty  = 1.50f;
+                this.frequencyPenalty = 0.00f;
+                this.repeatPenalty    = 1.00f;
+                this.dryMultiplier    = 0.80f;
+                this.maxTokens        = 2048;
             } else {
-                this.temperature     = 1.00f;
-                this.topP            = 0.95f;
-                this.topK            = 20;
-                this.presencePenalty = 0.60f;
-                this.repeatPenalty   = 1.00f;
-                if (newBudget < 0)       this.maxTokens = 3584;
+                this.temperature      = 1.00f;
+                this.topP             = 0.95f;
+                this.topK             = 20;
+                this.minP             = 0.05f;
+                this.presencePenalty  = 0.60f;
+                this.frequencyPenalty = 0.00f;
+                this.repeatPenalty    = 1.00f;
+                this.dryMultiplier    = 0.80f;
+                if (newBudget < 0)        this.maxTokens = 3584;
                 else if (newBudget > 512) this.maxTokens = 3072;
                 else                      this.maxTokens = 2048;
             }
             this.customSampling = false;
-            this.recipeVer = 3;
+            this.recipeVer = 4;
         }
 
         public void applyBudget(int newBudget) {
@@ -116,8 +125,8 @@ public final class ChatStore {
         }
 
         public String officialRecipeSummary() {
-            return String.format(Locale.US, "effort=%s · T=%.2f · P=%.2f · K=%d · Pres=%.2f",
-                    officialEffort(), temperature, topP, topK, presencePenalty);
+            return String.format(Locale.US, "effort=%s · T=%.2f · P=%.2f · MinP=%.2f · K=%d · Pres=%.2f · DRY=%.2f",
+                    officialEffort(), temperature, topP, minP, topK, presencePenalty, dryMultiplier);
         }
 
         public String budgetShortLabel() {
@@ -416,18 +425,21 @@ public final class ChatStore {
                     settings.themeMode       = s.optInt("themeMode", 0);
                     int rVer                 = s.optInt("recipeVer", 1);
                     boolean cust             = s.optBoolean("customSampling", false);
-                    if (rVer < 2 || (rVer < 3 && !cust)) {
-                        // Migrate legacy defaults cleanly to updated Qwen4-35B-A3B recipe (Pres=0.60 for Thinking ON)!
+                    if (rVer < 2 || (rVer < 4 && !cust)) {
+                        // Migrate legacy defaults cleanly to v4 Qwen4-35B-A3B recipe (MinP=0.05, DRY=0.80, Pres=0.60)!
                         settings.applyOfficialRecipe(settings.reasoningBudget);
                     } else {
-                        settings.temperature     = (float) s.optDouble("temperature", 1.00);
-                        settings.topP            = (float) s.optDouble("topP", 0.95);
-                        settings.topK            = s.optInt("topK", 20);
-                        settings.presencePenalty = (float) s.optDouble("presencePenalty", settings.reasoningBudget == 0 ? 1.50 : 0.60);
-                        settings.repeatPenalty   = (float) s.optDouble("repeatPenalty", 1.00);
-                        settings.maxTokens       = s.optInt("maxTokens", 2048);
-                        settings.customSampling  = cust;
-                        settings.recipeVer       = rVer;
+                        settings.temperature      = (float) s.optDouble("temperature", 1.00);
+                        settings.topP             = (float) s.optDouble("topP", 0.95);
+                        settings.topK             = s.optInt("topK", 20);
+                        settings.minP             = (float) s.optDouble("minP", 0.05);
+                        settings.presencePenalty  = (float) s.optDouble("presencePenalty", settings.reasoningBudget == 0 ? 1.50 : 0.60);
+                        settings.frequencyPenalty = (float) s.optDouble("frequencyPenalty", 0.00);
+                        settings.repeatPenalty    = (float) s.optDouble("repeatPenalty", 1.00);
+                        settings.dryMultiplier    = (float) s.optDouble("dryMultiplier", 0.80);
+                        settings.maxTokens        = s.optInt("maxTokens", 2048);
+                        settings.customSampling   = cust;
+                        settings.recipeVer        = rVer;
                     }
                 }
                 activeId = root.optString("activeId", null);
@@ -521,8 +533,11 @@ public final class ChatStore {
             s.put("temperature", settings.temperature);
             s.put("topP", settings.topP);
             s.put("topK", settings.topK);
+            s.put("minP", settings.minP);
             s.put("presencePenalty", settings.presencePenalty);
+            s.put("frequencyPenalty", settings.frequencyPenalty);
             s.put("repeatPenalty", settings.repeatPenalty);
+            s.put("dryMultiplier", settings.dryMultiplier);
             s.put("maxTokens", settings.maxTokens);
             s.put("customSampling", settings.customSampling);
             s.put("recipeVer", settings.recipeVer);

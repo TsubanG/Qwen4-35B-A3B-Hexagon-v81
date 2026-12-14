@@ -165,6 +165,9 @@ struct q4_engine_s {
     int32_t          tok_hist[4096];
     int              cur_pos;
     uint16_t *       pen_counts; // [Q4_N_VOCAB] fast O(1) presence/frequency penalty table
+    uint64_t         last_seed;
+    int              last_df2_steps;
+    int              last_df2_total_acc;
 
     pthread_mutex_t gen_mtx;
     volatile int    ready;
@@ -614,7 +617,7 @@ static void engine_unload(q4_engine_t * e) {
     free(e->pen_counts);
     e->pen_counts = NULL;
     q4_bpe_free(&e->bpe);
-    fprintf(stderr, "[Qwen4-Hex81] Engine unloaded & all Hexagon v81 RAM freed!\n");
+    fprintf(stderr, "\n[Qwen4-Hex81] Engine unloaded & all Hexagon v81 RAM freed!\n");
 }
 
 static void engine_reset(q4_engine_t * e) {
@@ -816,6 +819,13 @@ static inline void q8_0_dequant_256(const uint8_t * raw, float * out) {
 }
 
 static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
+static inline uint64_t splitmix64(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return z ? z : 0x9E3779B97F4A7C15ULL;
+}
 static inline float rand_u01(void) {
     g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
     return (float)((g_rng * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
@@ -824,17 +834,27 @@ static inline float rand_u01(void) {
 // =========================================================================
 // GENERATION PARAMETERS, PENALTIES & SPECULATIVE SAMPLING
 // =========================================================================
+#define Q4_DRY_BASE         1.75f
+#define Q4_DRY_ALLOWED_LEN  8
+#define Q4_DRY_LAST_N       512
+#define Q4_DRY_MAX_MATCH    64
+#define Q4_DRY_MAX_PENALTY  12.0f
+#define Q4_THINK_GRACE_TOKS 48
+
 typedef struct {
-    float temp;
-    float top_p;
-    int   top_k;
-    float presence_penalty;
-    float repeat_penalty;
-    float frequency_penalty;
-    int   reasoning_budget; // 0 = off, >0 = hard cap inside <think>, -1 = unlimited
-    char  reasoning_effort[16]; // "off" | "low" | "high" | "xhigh"
-    int   max_toks;
-    int   stream;
+    float    temp;
+    float    top_p;
+    int      top_k;
+    float    min_p;
+    float    presence_penalty;
+    float    repeat_penalty;
+    float    frequency_penalty;
+    float    dry_multiplier;
+    uint64_t seed;
+    int      reasoning_budget; // 0 = off, >0 = soft cap (+48 tok grace) inside <think>, -1 = unlimited
+    char     reasoning_effort[16]; // "off" | "low" | "high" | "xhigh"
+    int      max_toks;
+    int      stream;
 } q4_gen_params_t;
 
 // Stop/anomaly diagnostic bitmask passed in timings callback
@@ -846,19 +866,23 @@ typedef struct {
 #define Q4_FLAG_UNCLOSED_THINK    32
 
 typedef struct {
-    uint16_t * counts;     // [Q4_N_VOCAB], backed by e->pen_counts
-    int32_t    hist[4096]; // generated tokens in current completion
+    uint16_t * counts;        // [Q4_N_VOCAB], backed by e->pen_counts
+    int32_t    hist[4096];    // generated tokens in current completion
     int        n_hist;
-    int32_t    exempt[4];  // eos, pad, </think>
+    int        dry_base;      // DRY history floor (reset on </think> so answers can reuse <think> drafts!)
+    int32_t    think_end_tok; // </think> token ID (for speculative extra_toks boundary reset)
+    int32_t    exempt[4];     // eos, pad, </think>
     int        n_exempt;
-    int32_t    ban_tok;    // optional suppressed token (e.g. <think> after force-close)
+    int32_t    ban_tok;       // optional suppressed token (e.g. <think> after force-close)
 } q4_pen_ctx_t;
 
 static inline void pen_init(q4_pen_ctx_t * p, uint16_t * counts_buf, int32_t eos_id, int32_t pad_id, int32_t think_end_id) {
-    p->counts   = counts_buf;
-    p->n_hist   = 0;
-    p->n_exempt = 0;
-    p->ban_tok  = -1;
+    p->counts        = counts_buf;
+    p->n_hist        = 0;
+    p->dry_base      = 0;
+    p->think_end_tok = think_end_id;
+    p->n_exempt      = 0;
+    p->ban_tok       = -1;
     if (eos_id >= 0)       p->exempt[p->n_exempt++] = eos_id;
     if (pad_id >= 0)       p->exempt[p->n_exempt++] = pad_id;
     if (think_end_id >= 0) p->exempt[p->n_exempt++] = think_end_id;
@@ -938,6 +962,7 @@ static inline void pen_reset(q4_pen_ctx_t * p) {
         }
     }
     p->n_hist = 0;
+    p->dry_base = 0;
 }
 
 static inline void pen_add(q4_pen_ctx_t * p, int32_t tok) {
@@ -979,10 +1004,76 @@ static inline int pen_count_recent(const q4_pen_ctx_t * p, int32_t tok, const in
     return c;
 }
 
-static inline int gp_has_penalties(const q4_gen_params_t * gp) {
+static inline int gp_has_tok_penalties(const q4_gen_params_t * gp) {
     return gp && (gp->repeat_penalty > 1.0001f ||
                   fabsf(gp->presence_penalty) > 1e-4f ||
                   fabsf(gp->frequency_penalty) > 1e-4f);
+}
+
+static inline int gp_has_dry(const q4_gen_params_t * gp) {
+    return gp && gp->dry_multiplier > 1e-4f;
+}
+
+static inline int gp_has_penalties(const q4_gen_params_t * gp) {
+    return gp_has_tok_penalties(gp) || gp_has_dry(gp);
+}
+
+static inline int32_t pen_seq_at(const q4_pen_ctx_t * p, const int32_t * extra, int n_extra, int idx) {
+    (void)n_extra;
+    return (idx < p->n_hist) ? p->hist[idx] : extra[idx - p->n_hist];
+}
+
+// Lightweight DRY (Don't Repeat Yourself) sequence-level repetition penalty over the last <=512 generated tokens.
+// Penalizes candidates extending an exact suffix of length L >= 8 (leaves 3-7 tok XML/SVG/code syntax untouched while
+// crushing >=8-tok multi-line/prose loops up to -12.0 logits). Respects pen->dry_base so answers never clash with <think>.
+static void apply_dry_penalties(const int32_t * cand_ids, float * cand_logits, int n_cand,
+                                const q4_gen_params_t * gp, const q4_pen_ctx_t * pen,
+                                const int32_t * extra, int n_extra) {
+    if (!pen || !gp_has_dry(gp) || n_cand <= 0) return;
+    int total_len = pen->n_hist + n_extra;
+    int dry_base = pen->dry_base;
+    if (pen->think_end_tok >= 0 && extra && n_extra > 0) {
+        for (int k = 0; k < n_extra; ++k) {
+            if (extra[k] == pen->think_end_tok) dry_base = pen->n_hist + k + 1;
+        }
+    }
+    int win_start = total_len - Q4_DRY_LAST_N;
+    if (win_start < dry_base) win_start = dry_base;
+    if (total_len - win_start < Q4_DRY_ALLOWED_LEN + 1) return;
+    int last_idx = total_len - 1;
+    int32_t last_tok = pen_seq_at(pen, extra, n_extra, last_idx);
+
+    int max_l[64];
+    int n_cap = (n_cand <= 64) ? n_cand : 64;
+    memset(max_l, 0, (size_t)n_cap * sizeof(int));
+
+    for (int j = win_start; j < last_idx; ++j) {
+        if (pen_seq_at(pen, extra, n_extra, j) != last_tok) continue;
+        int L = 1;
+        int max_back = j - win_start + 1;
+        if (max_back > Q4_DRY_MAX_MATCH) max_back = Q4_DRY_MAX_MATCH;
+        while (L < max_back &&
+               pen_seq_at(pen, extra, n_extra, j - L) == pen_seq_at(pen, extra, n_extra, last_idx - L)) {
+            L++;
+        }
+        if (L < Q4_DRY_ALLOWED_LEN) continue;
+        int32_t next_tok = pen_seq_at(pen, extra, n_extra, j + 1);
+        for (int i = 0; i < n_cap; ++i) {
+            if (cand_ids[i] == next_tok) {
+                if (L > max_l[i]) max_l[i] = L;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < n_cap; ++i) {
+        if (max_l[i] >= Q4_DRY_ALLOWED_LEN && !pen_is_exempt(pen, cand_ids[i])) {
+            int excess = max_l[i] - Q4_DRY_ALLOWED_LEN;
+            if (excess > 16) excess = 16;
+            float dpen = gp->dry_multiplier * powf(Q4_DRY_BASE, (float)excess);
+            if (dpen > Q4_DRY_MAX_PENALTY) dpen = Q4_DRY_MAX_PENALTY;
+            cand_logits[i] -= dpen;
+        }
+    }
 }
 
 static inline float apply_pen_logit(float l, int32_t tok, const q4_gen_params_t * gp,
@@ -1003,7 +1094,7 @@ static inline float apply_pen_logit(float l, int32_t tok, const q4_gen_params_t 
 }
 
 // Run DFlash-2 5-layer DSP draft + CPU selector lattice walk -> returns n_draft tokens!
-// Applies the same presence/repeat penalties so draft proposals stay aligned with penalized target!
+// Applies the same presence/repeat/frequency/DRY penalties so draft proposals stay aligned with penalized target!
 // If temp > 1e-4 and top_k != 1, fills draft_q[i] = Q_i(draft[i]) AND optional draft_q_all[i][0..15] for exact lossless rejection sampling!
 static int engine_df2_draft_ex(q4_engine_t * e, int pos0, int32_t anchor, int n_draft,
                                const q4_gen_params_t * gp, const q4_pen_ctx_t * pen,
@@ -1014,7 +1105,8 @@ static int engine_df2_draft_ex(q4_engine_t * e, int pos0, int32_t anchor, int n_
     int B = n_draft + 1;
     float temp = gp ? gp->temp : 0.0f;
     int   top_k = gp ? gp->top_k : 1;
-    int   has_pen = (pen != NULL) && gp_has_penalties(gp);
+    int   has_tok_pen = (pen != NULL) && gp_has_tok_penalties(gp);
+    int   has_dry = (pen != NULL) && gp_has_dry(gp);
 
     if (pread_tok_embd(e, anchor, e->io->batch_tok_embd[0]) != 0) return -1;
     for (int i = 1; i < B; ++i) {
@@ -1049,8 +1141,6 @@ static int engine_df2_draft_ex(q4_engine_t * e, int pos0, int32_t anchor, int n_
         for (int r = 0; r < Q4DF2_SEL_RANK; ++r) cond[r] = prev_f[r] * g[r];
 
         float scores[Q4DF2_SEL_TOPK];
-        int best_c = 0;
-        float best_s = -1e30f;
         for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
             int32_t cid = e->io->df2_cand_ids[i][c];
             uint64_t noff = e->df2_hdr.sel_next_file_offset + (uint64_t)cid * rb;
@@ -1062,27 +1152,50 @@ static int engine_df2_draft_ex(q4_engine_t * e, int pos0, int32_t anchor, int n_
             }
             float sc = pair_s + e->io->df2_cand_unary[i][c];
             if (pen && pen->ban_tok >= 0 && cid == pen->ban_tok) sc = -1e30f;
-            else if (has_pen) sc = apply_pen_logit(sc, cid, gp, pen, out_draft, i);
+            else if (has_tok_pen) sc = apply_pen_logit(sc, cid, gp, pen, out_draft, i);
             scores[c] = sc;
+        }
+        if (has_dry) {
+            apply_dry_penalties(e->io->df2_cand_ids[i], scores, Q4DF2_SEL_TOPK, gp, pen, out_draft, i);
+        }
+        int best_c = 0;
+        float best_s = -1e30f;
+        for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
             if (scores[c] > best_s) { best_s = scores[c]; best_c = c; }
         }
 
         if (temp > 1e-4f && top_k != 1 && out_q) {
             float probs[Q4DF2_SEL_TOPK], sum = 0.0f;
             for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
-                probs[c] = expf((scores[c] - best_s) / temp);
+                probs[c] = (scores[c] <= -1e20f) ? 0.0f : expf((scores[c] - best_s) / temp);
                 sum += probs[c];
             }
+            if (sum <= 0.0f) {
+                for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) probs[c] = (c == best_c) ? 1.0f : 0.0f;
+            } else {
+                for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) probs[c] /= sum;
+                if (gp && gp->min_p > 0.0f) {
+                    float p_thresh = probs[best_c] * gp->min_p;
+                    float sum2 = 0.0f;
+                    for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
+                        if (c != best_c && probs[c] < p_thresh) probs[c] = 0.0f;
+                        sum2 += probs[c];
+                    }
+                    if (sum2 > 0.0f) {
+                        for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) probs[c] /= sum2;
+                    }
+                }
+            }
             for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
-                probs[c] /= sum;
                 if (out_q_all) out_q_all[i][c] = probs[c];
             }
             float r = rand_u01();
             float acc = 0.0f;
             int pick = best_c;
             for (int c = 0; c < Q4DF2_SEL_TOPK; ++c) {
+                if (probs[c] <= 0.0f) continue;
                 acc += probs[c];
-                if (r <= acc) { pick = c; break; }
+                if (r < acc) { pick = c; break; }
             }
             best_c = pick;
             out_q[i] = probs[best_c];
@@ -1101,7 +1214,13 @@ static int engine_df2_draft_ex(q4_engine_t * e, int pos0, int32_t anchor, int n_
 
 static int engine_df2_draft(q4_engine_t * e, int pos0, int32_t anchor, int n_draft,
                             float temp, int32_t * out_draft, float * out_q, double * out_sel_us) {
-    q4_gen_params_t gp = { temp, 1.0f, (temp > 1e-4f ? 64 : 1), 0.0f, 1.0f, 0.0f, 0, "off", 0, 0 };
+    q4_gen_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.temp = temp;
+    gp.top_p = 1.0f;
+    gp.top_k = (temp > 1e-4f ? 64 : 1);
+    gp.repeat_penalty = 1.0f;
+    snprintf(gp.reasoning_effort, sizeof(gp.reasoning_effort), "off");
     return engine_df2_draft_ex(e, pos0, anchor, n_draft, &gp, NULL, out_draft, out_q, NULL, out_sel_us);
 }
 
@@ -1152,15 +1271,17 @@ static int engine_prefill(q4_engine_t * e, const int32_t * toks, int n_prompt, i
     return engine_prefill_ex(e, toks, n_prompt, out_first_tok, temp, top_p, top_k, NULL, NULL);
 }
 
-// Prepare penalized + re-sorted top-k/top-p probability distribution over DSP's valid Top-K logits
+// Prepare penalized + re-sorted top-k/min-p/top-p probability distribution over DSP's valid Top-K logits
 // Guards against v2 HMX padded sentinel entries (id < 0 or logit <= -1e20f) so -1 can never be sampled!
 static int prepare_top64_dist(const int32_t * raw_ids, const float * raw_logits,
                               const q4_gen_params_t * gp, const q4_pen_ctx_t * pen,
                               const int32_t * extra_toks, int n_extra,
                               int32_t out_ids[64], float out_probs[64]) {
     float adj[64];
-    int has_ban = (pen != NULL && pen->ban_tok >= 0);
-    int has_pen = (pen != NULL) && gp_has_penalties(gp);
+    int has_ban     = (pen != NULL && pen->ban_tok >= 0);
+    int has_tok_pen = (pen != NULL) && gp_has_tok_penalties(gp);
+    int has_dry     = (pen != NULL) && gp_has_dry(gp);
+    int has_pen     = has_tok_pen || has_dry;
     int n_valid = 0;
     for (int i = 0; i < 64; ++i) {
         int32_t id = raw_ids[i];
@@ -1168,7 +1289,7 @@ static int prepare_top64_dist(const int32_t * raw_ids, const float * raw_logits,
         if (id < 0 || id >= Q4_N_VOCAB || lg <= -1e20f) continue;
         if (has_ban && id == pen->ban_tok) continue;
         out_ids[n_valid] = id;
-        adj[n_valid]     = has_pen ? apply_pen_logit(lg, id, gp, pen, extra_toks, n_extra) : lg;
+        adj[n_valid]     = has_tok_pen ? apply_pen_logit(lg, id, gp, pen, extra_toks, n_extra) : lg;
         n_valid++;
     }
     if (n_valid == 0) {
@@ -1176,8 +1297,11 @@ static int prepare_top64_dist(const int32_t * raw_ids, const float * raw_logits,
         out_probs[0] = 1.0f;
         return 1;
     }
+    if (has_dry) {
+        apply_dry_penalties(out_ids, adj, n_valid, gp, pen, extra_toks, n_extra);
+    }
     if (has_pen) {
-        // Re-sort descending so top-k / top-p / argmax operate on penalized logits!
+        // Re-sort descending so top-k / min-p / top-p / argmax operate on penalized logits!
         for (int i = 1; i < n_valid; ++i) {
             int32_t kid = out_ids[i];
             float   kl  = adj[i];
@@ -1203,10 +1327,26 @@ static int prepare_top64_dist(const int32_t * raw_ids, const float * raw_logits,
         sum += out_probs[i];
     }
     if (sum <= 0.0f) { out_probs[0] = 1.0f; return 1; }
+    for (int i = 0; i < n; ++i) out_probs[i] /= sum;
+
+    // Min-P truncation (llama.cpp semantics: keep tokens with p >= p_max * min_p, always keep index 0)
+    if (gp->min_p > 0.0f && n > 1) {
+        float p_thresh = out_probs[0] * gp->min_p;
+        int n_mp = 1;
+        float sum_mp = out_probs[0];
+        while (n_mp < n && out_probs[n_mp] >= p_thresh) {
+            sum_mp += out_probs[n_mp];
+            n_mp++;
+        }
+        n = n_mp;
+        if (sum_mp > 0.0f) {
+            for (int i = 0; i < n; ++i) out_probs[i] /= sum_mp;
+        }
+    }
+
     float cum = 0.0f;
     int cut = n;
     for (int i = 0; i < n; ++i) {
-        out_probs[i] /= sum;
         cum += out_probs[i];
         if (cum >= gp->top_p) { cut = i + 1; break; }
     }
@@ -1226,8 +1366,9 @@ static int32_t sample_top64_ex(const int32_t * ids, const float * logits,
     if (cut <= 1) return p_ids[0];
     float r = rand_u01(), acc = 0.0f;
     for (int i = 0; i < cut; ++i) {
+        if (p_probs[i] <= 0.0f) continue;
         acc += p_probs[i];
-        if (r <= acc) return p_ids[i];
+        if (r < acc) return p_ids[i];
     }
     return p_ids[0];
 }
@@ -1281,8 +1422,9 @@ static int verify_spec_batch_ex(const q4hex_step_io_t * io, const int32_t * draf
                 if (rsum > 1e-7f) {
                     float r = rand_u01() * rsum, acc = 0.0f;
                     for (int j = 0; j < cut; ++j) {
+                        if (p_probs[j] <= 0.0f) continue;
                         acc += p_probs[j];
-                        if (r <= acc) { pick = p_ids[j]; break; }
+                        if (r < acc) { pick = p_ids[j]; break; }
                     }
                 }
                 out_emitted[m++] = pick;
@@ -1298,7 +1440,13 @@ static int verify_spec_batch_ex(const q4hex_step_io_t * io, const int32_t * draf
 
 static int verify_spec_batch(const q4hex_step_io_t * io, const int32_t * draft, const float * draft_q,
                              int n_draft, float temp, float top_p, int top_k, int32_t * out_emitted) {
-    q4_gen_params_t gp = { temp, top_p, top_k, 0.0f, 1.0f, 0.0f, 0, "off", 0, 0 };
+    q4_gen_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.temp = temp;
+    gp.top_p = top_p;
+    gp.top_k = top_k;
+    gp.repeat_penalty = 1.0f;
+    snprintf(gp.reasoning_effort, sizeof(gp.reasoning_effort), "off");
     return verify_spec_batch_ex(io, draft, draft_q, NULL, n_draft, &gp, NULL, out_emitted);
 }
 
@@ -1440,6 +1588,40 @@ static void build_chatml_from_arrays(const char * const * roles, const char * co
     }
 }
 
+// Track unclosed '<' tags on the current line and detect clean sentence/newline boundaries
+// during the soft think-budget grace window so forced </think> never cuts mid-word or mid-tag.
+static int piece_is_clean_think_boundary(const char * piece, size_t plen, int * line_open_lt) {
+    int open_lt = line_open_lt ? *line_open_lt : 0;
+    int clean_nl = 0;
+    for (size_t i = 0; i < plen; ++i) {
+        unsigned char c = (unsigned char)piece[i];
+        if (c == '<') {
+            open_lt = 1;
+        } else if (c == '>') {
+            open_lt = 0;
+        } else if (c == '\n') {
+            if (!open_lt) clean_nl = 1;
+            open_lt = 0;
+        }
+    }
+    if (line_open_lt) *line_open_lt = open_lt;
+    if (open_lt) return 0; // never close while '<' tag is unclosed on current line
+    if (clean_nl) return 1;
+    size_t end = plen;
+    while (end > 0 && (piece[end - 1] == ' ' || piece[end - 1] == '\t' || piece[end - 1] == '\r')) end--;
+    if (end == 0) return 0;
+    unsigned char last = (unsigned char)piece[end - 1];
+    if (last == '.' || last == '!' || last == '?' || last == ';') return 1;
+    if (end >= 3) {
+        unsigned char b0 = (unsigned char)piece[end - 3];
+        unsigned char b1 = (unsigned char)piece[end - 2];
+        unsigned char b2 = (unsigned char)piece[end - 1];
+        if (b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) return 1; // 。
+        if (b0 == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F || b2 == 0x9B)) return 1; // ！ ？ ；
+    }
+    return 0;
+}
+
 static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4_gen_params_t * gp_in,
                                   q4_prefill_cb_t on_prefill,
                                   q4_chunk_cb_t on_chunk, q4_timings_cb_t on_timings, void * ctx) {
@@ -1451,8 +1633,14 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
     if (gp.top_p < 0.01f) gp.top_p = 0.01f;
     if (gp.top_p > 1.0f)  gp.top_p = 1.0f;
     if (gp.top_k <= 0 || gp.top_k > 64) gp.top_k = 64;
+    if (gp.min_p < 0.0f) gp.min_p = 0.0f;
+    if (gp.min_p > 1.0f) gp.min_p = 1.0f;
     if (gp.repeat_penalty < 1.0f) gp.repeat_penalty = 1.0f;
     if (gp.repeat_penalty > 3.0f) gp.repeat_penalty = 3.0f;
+    if (gp.frequency_penalty < -2.0f) gp.frequency_penalty = -2.0f;
+    if (gp.frequency_penalty > 4.0f)  gp.frequency_penalty = 4.0f;
+    if (gp.dry_multiplier < 0.0f)  gp.dry_multiplier = 0.0f;
+    if (gp.dry_multiplier > 10.0f) gp.dry_multiplier = 10.0f;
 
     int32_t * toks = (int32_t *) malloc(4096 * sizeof(int32_t));
     if (!toks) return -2;
@@ -1460,15 +1648,40 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
 
     int32_t think_start_id = bpe_find_tok(&e->bpe, "<think>", 7);
     int32_t think_end_id   = bpe_find_tok(&e->bpe, "</think>", 8);
-    int32_t close_toks[8];
-    int n_close = q4_bpe_encode(&e->bpe, "\n</think>\n\n", close_toks, 7);
-    if (n_close <= 0 && think_end_id >= 0) {
-        close_toks[0] = think_end_id;
-        n_close = 1;
+    const char * close_clean_str = "\n</think>\n\n";
+    const char * close_hard_str  = "\n\nConsidering the limited time, I will give the final answer now.\n</think>\n\n";
+    int32_t close_clean_toks[8];
+    int32_t close_hard_toks[32];
+    int n_close_clean = q4_bpe_encode(&e->bpe, close_clean_str, close_clean_toks, 7);
+    if (n_close_clean <= 0 && think_end_id >= 0) {
+        close_clean_toks[0] = think_end_id;
+        n_close_clean = 1;
+    }
+    int n_close_hard = q4_bpe_encode(&e->bpe, close_hard_str, close_hard_toks, 30);
+    if (n_close_hard <= 0) {
+        for (int ci = 0; ci < n_close_clean; ++ci) close_hard_toks[ci] = close_clean_toks[ci];
+        n_close_hard = n_close_clean;
+        close_hard_str = close_clean_str;
     }
 
     pthread_mutex_lock(&e->gen_mtx);
     e->gen_abort = 0;
+    e->last_df2_steps = 0;
+    e->last_df2_total_acc = 0;
+
+    static uint64_t s_rng_nonce = 0;
+    uint64_t actual_seed = gp.seed;
+    if (actual_seed == 0ULL) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t t = ((uint64_t)ts.tv_sec * 1000000007ULL) ^ (uint64_t)ts.tv_nsec;
+        uint64_t p = (uint64_t)getpid();
+        uint64_t c = __sync_add_and_fetch(&s_rng_nonce, 1ULL);
+        actual_seed = splitmix64(t ^ (p << 32) ^ (c * 0x9E3779B97F4A7C15ULL));
+    }
+    e->last_seed = actual_seed;
+    g_rng = splitmix64(actual_seed);
+
     engine_reset(e);
 
     q4_pen_ctx_t * pen = (q4_pen_ctx_t *) calloc(1, sizeof(q4_pen_ctx_t));
@@ -1489,10 +1702,12 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
     unsigned char u8buf[16];
     size_t u8len = 0;
 
-    int in_think     = (gp.reasoning_budget != 0);
-    int think_toks   = 0;
-    int stop_flags   = 0;
-    int loop_base    = 0;
+    int in_think           = (gp.reasoning_budget != 0);
+    int think_toks         = 0;
+    int think_line_open_lt = 0;
+    int think_last_clean   = 0;
+    int stop_flags         = 0;
+    int loop_base          = 0;
     char think_tail[24] = {0};
     size_t think_tail_len = 0;
 
@@ -1509,7 +1724,10 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
         if (in_think) { \
             if ((tk) == think_end_id) { \
                 in_think = 0; \
+                think_line_open_lt = 0; \
+                think_last_clean = 0; \
                 loop_base = pen->n_hist; \
+                pen->dry_base = pen->n_hist; \
             } else { \
                 if (plen > 0) { \
                     size_t take = plen < 16 ? plen : 16; \
@@ -1525,13 +1743,19 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
                 } \
                 if (strstr(think_tail, "</think>") != NULL) { \
                     in_think = 0; \
+                    think_line_open_lt = 0; \
+                    think_last_clean = 0; \
                     loop_base = pen->n_hist; \
+                    pen->dry_base = pen->n_hist; \
                 } else { \
                     think_toks++; \
+                    think_last_clean = piece_is_clean_think_boundary(piece, plen, &think_line_open_lt); \
                 } \
             } \
         } else if (think_start_id >= 0 && (tk) == think_start_id) { \
             in_think = 1; \
+            think_line_open_lt = 0; \
+            think_last_clean = 0; \
             think_tail_len = 0; \
             think_tail[0] = '\0'; \
         } \
@@ -1550,32 +1774,62 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
         } \
     } while (0)
 
-    // Only emit & inject \n</think>\n\n when room remains to continue generating the answer!
-    // Otherwise stop honestly with in_think=1 so unclosed thinking stays inside the thinking area.
-    #define D_FORCE_CLOSE(reason_flag) do { \
-        if (!stopped && !e->stop_flag && !e->gen_abort && n_close > 0 && (1 + n_close <= Q4_MAX_BATCH) && (n_gen + n_close < gp.max_toks) && (e->cur_pos + 1 + n_close < 4094)) { \
+    // Graceful soft think-budget close: clean "\n</think>\n\n" on sentence/newline boundary,
+    // or smooth transition when the 48-token grace window expires. Splits batches if > max_chunk.
+    #define D_FORCE_CLOSE(reason_flag, is_hard) do { \
+        const char * _cstr = (is_hard) ? close_hard_str : close_clean_str; \
+        const int32_t * _ctoks = (is_hard) ? close_hard_toks : close_clean_toks; \
+        int _cn = (is_hard) ? n_close_hard : n_close_clean; \
+        if (_cn <= 0 || (n_gen + _cn >= gp.max_toks) || (e->cur_pos + 1 + _cn >= 4094)) { \
+            _cstr = close_clean_str; _ctoks = close_clean_toks; _cn = n_close_clean; \
+        } \
+        if (!stopped && !e->stop_flag && !e->gen_abort && _cn > 0 && (1 + _cn <= 32) && (n_gen + _cn < gp.max_toks) && (e->cur_pos + 1 + _cn < 4094)) { \
             u8len = 0; \
-            D_EMIT_BYTES("\n</think>\n\n", 11); \
+            D_EMIT_BYTES(_cstr, strlen(_cstr)); \
             in_think = 0; \
+            think_line_open_lt = 0; \
+            think_last_clean = 0; \
             stop_flags |= (reason_flag); \
             if (think_start_id >= 0) pen->ban_tok = think_start_id; \
-            for (int _ci = 0; _ci < n_close; ++_ci) pen_add(pen, close_toks[_ci]); \
+            for (int _ci = 0; _ci < _cn; ++_ci) pen_add(pen, _ctoks[_ci]); \
             loop_base = pen->n_hist; \
-            n_gen += n_close; \
-            int32_t _inj[12]; \
+            pen->dry_base = pen->n_hist; \
+            n_gen += _cn; \
+            int32_t _inj[36]; \
             _inj[0] = cur_tok; \
-            for (int _ci = 0; _ci < n_close; ++_ci) _inj[1 + _ci] = close_toks[_ci]; \
-            int _in_n = 1 + n_close; \
-            int _pos_inj = e->cur_pos; \
-            if (engine_step_batch(e, _inj, _in_n, 1, e->has_df2 ? 1 : 0, (1u << (_in_n - 1))) != 0) { \
-                stopped = 1; \
-            } else { \
-                if (e->has_df2) engine_df2_inject(e, _pos_inj, _in_n); \
-                cur_tok = sample_top64_ex(e->io->batch_top_ids[_in_n - 1], e->io->batch_top_logits[_in_n - 1], &gp, pen, NULL, 0); \
+            for (int _ci = 0; _ci < _cn; ++_ci) _inj[1 + _ci] = _ctoks[_ci]; \
+            int _in_n = 1 + _cn; \
+            int _max_ch = (e->hdr.version >= 2u) ? Q4_MAX_BATCH : Q4_MAX_SPEC_BATCH; \
+            int _off = 0, _last_lb = 0; \
+            while (_off < _in_n) { \
+                int _ch = _in_n - _off; \
+                if (_ch > _max_ch) _ch = _max_ch; \
+                int _is_last = (_off + _ch == _in_n); \
+                int _pos_inj = e->cur_pos; \
+                uint32_t _lm = _is_last ? (1u << (_ch - 1)) : 0u; \
+                if (engine_step_batch(e, _inj + _off, _ch, 1, e->has_df2 ? 1 : 0, _lm) != 0) { \
+                    stopped = 1; break; \
+                } \
+                if (e->has_df2) engine_df2_inject(e, _pos_inj, _ch); \
+                _last_lb = _ch - 1; \
+                _off += _ch; \
+            } \
+            if (!stopped) { \
+                cur_tok = sample_top64_ex(e->io->batch_top_ids[_last_lb], e->io->batch_top_logits[_last_lb], &gp, pen, NULL, 0); \
                 D_EMIT_TOK(cur_tok); \
             } \
         } else { \
             stopped = 1; \
+        } \
+    } while (0)
+
+    #define D_CHECK_THINK_BUDGET() do { \
+        if (!stopped && !e->stop_flag && !e->gen_abort && in_think && gp.reasoning_budget > 0) { \
+            if (think_toks >= gp.reasoning_budget + Q4_THINK_GRACE_TOKS) { \
+                D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED, 1); \
+            } else if (think_toks >= gp.reasoning_budget && think_last_clean) { \
+                D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED, 0); \
+            } \
         } \
     } while (0)
 
@@ -1591,9 +1845,7 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
     } while (0)
 
     if (!stopped && !e->gen_abort) D_EMIT_TOK(cur_tok);
-    if (!stopped && !e->stop_flag && !e->gen_abort && in_think && gp.reasoning_budget > 0 && think_toks >= gp.reasoning_budget) {
-        D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED);
-    }
+    D_CHECK_THINK_BUDGET();
 
     if (e->has_df2 && e->n_draft != 0) {
         int adaptive = (e->n_draft < 0);
@@ -1609,9 +1861,7 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
                 engine_df2_inject(e, pos0, 1);
                 cur_tok = sample_top64_ex(e->io->batch_top_ids[0], e->io->batch_top_logits[0], &gp, pen, NULL, 0);
                 D_EMIT_TOK(cur_tok);
-                if (!stopped && !e->stop_flag && !e->gen_abort && in_think && gp.reasoning_budget > 0 && think_toks >= gp.reasoning_budget) {
-                    D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED);
-                }
+                D_CHECK_THINK_BUDGET();
                 D_CHECK_LOOP();
                 if (bypass_rem > 0) bypass_rem--;
                 continue;
@@ -1632,23 +1882,58 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
             if (engine_step_batch(e, ver_in, nd + 1, 0, 1, lmask) != 0) break;
 
             int k = verify_spec_batch_ex(e->io, draft, draft_q, draft_q_all, nd, &gp, pen, emitted);
+            e->last_df2_steps++;
+            e->last_df2_total_acc += k;
             int k_use = 0, hit_budget = 0;
-            int tmp_in_think = in_think, tmp_think_toks = think_toks;
+            int tmp_in_think = in_think, tmp_think_toks = think_toks, tmp_open_lt = think_line_open_lt;
+            char tmp_tail[24];
+            size_t tmp_tail_len = think_tail_len;
+            memcpy(tmp_tail, think_tail, sizeof(tmp_tail));
             for (int j = 0; j < k; ++j) {
                 int32_t tk = emitted[j];
                 k_use = j + 1;
                 if (tk == (int32_t)e->hdr.eos_token_id || tk == (int32_t)e->hdr.pad_token_id) break;
                 if (tmp_in_think) {
-                    if (tk == think_end_id) tmp_in_think = 0;
-                    else {
-                        tmp_think_toks++;
-                        if (gp.reasoning_budget > 0 && tmp_think_toks >= gp.reasoning_budget) {
-                            hit_budget = 1;
-                            break;
+                    if (tk == think_end_id) {
+                        tmp_in_think = 0;
+                        tmp_open_lt = 0;
+                    } else {
+                        char tpiece[256];
+                        size_t tplen = q4_bpe_decode_tok(&e->bpe, tk, tpiece, sizeof(tpiece));
+                        if (tplen > 0) {
+                            size_t take = tplen < 16 ? tplen : 16;
+                            const char * srcp = tpiece + (tplen - take);
+                            if (tmp_tail_len + take >= sizeof(tmp_tail)) {
+                                size_t keep = (sizeof(tmp_tail) - 1) - take;
+                                memmove(tmp_tail, tmp_tail + (tmp_tail_len - keep), keep);
+                                tmp_tail_len = keep;
+                            }
+                            memcpy(tmp_tail + tmp_tail_len, srcp, take);
+                            tmp_tail_len += take;
+                            tmp_tail[tmp_tail_len] = '\0';
+                        }
+                        if (strstr(tmp_tail, "</think>") != NULL) {
+                            tmp_in_think = 0;
+                            tmp_open_lt = 0;
+                        } else {
+                            tmp_think_toks++;
+                            int tmp_clean = piece_is_clean_think_boundary(tpiece, tplen, &tmp_open_lt);
+                            if (gp.reasoning_budget > 0) {
+                                if (tmp_think_toks >= gp.reasoning_budget + Q4_THINK_GRACE_TOKS) {
+                                    hit_budget = 2;
+                                    break;
+                                } else if (tmp_think_toks >= gp.reasoning_budget && tmp_clean) {
+                                    hit_budget = 1;
+                                    break;
+                                }
+                            }
                         }
                     }
                 } else if (think_start_id >= 0 && tk == think_start_id) {
                     tmp_in_think = 1;
+                    tmp_open_lt = 0;
+                    tmp_tail_len = 0;
+                    tmp_tail[0] = '\0';
                 }
                 if (n_gen + k_use >= gp.max_toks) break;
             }
@@ -1668,7 +1953,7 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
                 cur_tok = emitted[j];
             }
             if (hit_budget && in_think && !stopped && !e->stop_flag && !e->gen_abort) {
-                D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED);
+                D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED, hit_budget == 2);
             }
             D_CHECK_LOOP();
         }
@@ -1677,9 +1962,7 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
             if (engine_step(e, cur_tok, 1) != 0) break;
             cur_tok = sample_top64_ex(e->io->top_ids, e->io->top_logits, &gp, pen, NULL, 0);
             D_EMIT_TOK(cur_tok);
-            if (!stopped && !e->stop_flag && !e->gen_abort && in_think && gp.reasoning_budget > 0 && think_toks >= gp.reasoning_budget) {
-                D_FORCE_CLOSE(Q4_FLAG_THINK_FORCED);
-            }
+            D_CHECK_THINK_BUDGET();
             D_CHECK_LOOP();
         }
     }
@@ -1693,6 +1976,7 @@ static int engine_generate_direct(q4_engine_t * e, const char * prompt, const q4
         if (in_think)             stop_flags |= Q4_FLAG_UNCLOSED_THINK;
     }
     #undef D_CHECK_LOOP
+    #undef D_CHECK_THINK_BUDGET
     #undef D_FORCE_CLOSE
     #undef D_EMIT_TOK
     #undef D_EMIT_BYTES
@@ -1745,8 +2029,9 @@ void qwen4_native_unload(void) {
 }
 
 int qwen4_native_generate(const char * const * roles, const char * const * contents, int n_msgs,
-                          float temp, float top_p, int top_k,
-                          float presence_penalty, float repeat_penalty,
+                          float temp, float top_p, int top_k, float min_p,
+                          float presence_penalty, float frequency_penalty,
+                          float repeat_penalty, float dry_multiplier,
                           int max_toks, int reasoning_budget,
                           q4_prefill_cb_t on_prefill,
                           q4_chunk_cb_t on_chunk, q4_timings_cb_t on_timings, void * ctx) {
@@ -1757,13 +2042,17 @@ int qwen4_native_generate(const char * const * roles, const char * const * conte
 
     q4_gen_params_t gp;
     memset(&gp, 0, sizeof(gp));
-    gp.temp             = temp;
-    gp.top_p            = top_p;
-    gp.top_k            = top_k;
-    gp.presence_penalty = presence_penalty;
-    gp.repeat_penalty   = repeat_penalty;
-    gp.max_toks         = max_toks;
-    gp.reasoning_budget = reasoning_budget;
+    gp.temp              = temp;
+    gp.top_p             = top_p;
+    gp.top_k             = top_k;
+    gp.min_p             = min_p;
+    gp.presence_penalty  = presence_penalty;
+    gp.frequency_penalty = frequency_penalty;
+    gp.repeat_penalty    = repeat_penalty;
+    gp.dry_multiplier    = dry_multiplier;
+    gp.seed              = 0ULL;
+    gp.max_toks          = max_toks;
+    gp.reasoning_budget  = reasoning_budget;
 
     int rc = engine_generate_direct(&g_srv_eng, prompt, &gp, on_prefill, on_chunk, on_timings, ctx);
     free(prompt);
@@ -1771,20 +2060,89 @@ int qwen4_native_generate(const char * const * roles, const char * const * conte
 }
 
 #ifndef QWEN4_AS_LIB
+typedef struct {
+    q4_engine_t *           eng;
+    const char *            model_path;
+    const q4_gen_params_t * gp;
+    FILE *                  out_fp;
+    const char *            json_summary_path;
+} cli_gen_ctx_t;
+
+static void json_write_escaped(FILE * f, const char * s) {
+    fputc('"', f);
+    if (s) {
+        for (const unsigned char * p = (const unsigned char *)s; *p; ++p) {
+            if (*p == '"')       fputs("\\\"", f);
+            else if (*p == '\\') fputs("\\\\", f);
+            else if (*p == '\n') fputs("\\n", f);
+            else if (*p == '\r') fputs("\\r", f);
+            else if (*p == '\t') fputs("\\t", f);
+            else if (*p < 0x20)  fprintf(f, "\\u%04x", (unsigned)*p);
+            else                 fputc((int)*p, f);
+        }
+    }
+    fputc('"', f);
+}
+
 static void cli_chunk_cb(const char * utf8, size_t len, void * ctx) {
-    (void)ctx;
+    cli_gen_ctx_t * c = (cli_gen_ctx_t *)ctx;
+    if (c && c->out_fp && len > 0) {
+        fwrite(utf8, 1, len, c->out_fp);
+    }
     fwrite(utf8, 1, len, stdout);
     fflush(stdout);
 }
+
 static void cli_timings_cb(int prompt_n, double prompt_ms, double pp_s,
                            int pred_n, double pred_ms, double tg_s,
                            int think_toks, int stop_flags, void * ctx) {
-    (void)ctx;
+    cli_gen_ctx_t * c = (cli_gen_ctx_t *)ctx;
     int forced = (stop_flags & Q4_FLAG_THINK_FORCED) != 0;
+    int df2_on = (c && c->eng && c->eng->has_df2 && c->eng->n_draft != 0) ? 1 : 0;
+    double df2_acc = (c && c->eng && c->eng->last_df2_steps > 0)
+            ? ((double)c->eng->last_df2_total_acc / (double)c->eng->last_df2_steps) : 0.0;
+    uint64_t seed = (c && c->eng) ? c->eng->last_seed : 0ULL;
+
     printf("\n\n=== M3 HEXAGON v81 DIRECT TELEMETRY ===\n");
     printf("Prefill: %d tok in %.1f ms (%.2f tok/s)\n", prompt_n, prompt_ms, pp_s);
-    printf("Decode:  %d tok in %.1f ms => %.2f tok/s | reasoning_tokens=%d reasoning_forced=%s stop_flags=0x%x\n",
-           pred_n, pred_ms, tg_s, think_toks, forced ? "true" : "false", stop_flags);
+    printf("Decode:  %d tok in %.1f ms => %.2f tok/s | reasoning_tokens=%d reasoning_forced=%s stop_flags=0x%x seed=%llu df2=%s df2_acc=%.2f\n",
+           pred_n, pred_ms, tg_s, think_toks, forced ? "true" : "false", stop_flags,
+           (unsigned long long)seed, df2_on ? "true" : "false", df2_acc);
+    fflush(stdout);
+
+    if (c && c->json_summary_path && c->json_summary_path[0]) {
+        FILE * jf = fopen(c->json_summary_path, "wb");
+        if (jf) {
+            const q4_gen_params_t * gp = c->gp;
+            fprintf(jf, "{\n");
+            fprintf(jf, "  \"model\": "); json_write_escaped(jf, c->model_path ? c->model_path : ""); fprintf(jf, ",\n");
+            fprintf(jf, "  \"seed\": %llu,\n", (unsigned long long)seed);
+            fprintf(jf, "  \"prefill_toks\": %d,\n", prompt_n);
+            fprintf(jf, "  \"prefill_ms\": %.2f,\n", prompt_ms);
+            fprintf(jf, "  \"prefill_tps\": %.2f,\n", pp_s);
+            fprintf(jf, "  \"decode_toks\": %d,\n", pred_n);
+            fprintf(jf, "  \"decode_ms\": %.2f,\n", pred_ms);
+            fprintf(jf, "  \"decode_tps\": %.2f,\n", tg_s);
+            fprintf(jf, "  \"reasoning_tokens\": %d,\n", think_toks);
+            fprintf(jf, "  \"reasoning_forced\": %s,\n", forced ? "true" : "false");
+            fprintf(jf, "  \"stop_flags\": %d,\n", stop_flags);
+            fprintf(jf, "  \"temp\": %.4f,\n", gp ? gp->temp : 0.0f);
+            fprintf(jf, "  \"top_p\": %.4f,\n", gp ? gp->top_p : 0.0f);
+            fprintf(jf, "  \"top_k\": %d,\n", gp ? gp->top_k : 0);
+            fprintf(jf, "  \"min_p\": %.4f,\n", gp ? gp->min_p : 0.0f);
+            fprintf(jf, "  \"presence_penalty\": %.4f,\n", gp ? gp->presence_penalty : 0.0f);
+            fprintf(jf, "  \"frequency_penalty\": %.4f,\n", gp ? gp->frequency_penalty : 0.0f);
+            fprintf(jf, "  \"repeat_penalty\": %.4f,\n", gp ? gp->repeat_penalty : 1.0f);
+            fprintf(jf, "  \"dry_multiplier\": %.4f,\n", gp ? gp->dry_multiplier : 0.0f);
+            fprintf(jf, "  \"df2_enabled\": %s,\n", df2_on ? "true" : "false");
+            fprintf(jf, "  \"df2_accept_avg\": %.3f\n", df2_acc);
+            fprintf(jf, "}\n");
+            fclose(jf);
+        } else {
+            fprintf(stderr, "[Qwen4-Hex81] warn: failed to write --json-summary %s: %s\n",
+                    c->json_summary_path, strerror(errno));
+        }
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -1798,11 +2156,17 @@ int main(int argc, char ** argv) {
     int n_draft = 5;
     int use_direct_gen = 0;
     int reasoning_budget = 0;
-    float cli_temp = 0.0f, cli_top_p = 0.9f, cli_pres_pen = 0.0f, cli_rep_pen = 1.0f;
+    float cli_temp = 0.0f, cli_top_p = 0.9f, cli_min_p = -1.0f;
+    float cli_pres_pen = 0.0f, cli_freq_pen = 0.0f, cli_rep_pen = 1.0f, cli_dry_mult = 0.80f;
     int cli_top_k = 20;
+    uint64_t cli_seed = 0ULL;
     const char * sys_prompt = NULL;
     const char * prompt = NULL;
+    const char * prompt_file = NULL;
+    const char * out_file = NULL;
+    const char * json_summary = NULL;
     const char * raw_toks = NULL;
+    char * prompt_buf = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) q4hex = argv[++i];
@@ -1815,24 +2179,51 @@ int main(int argc, char ** argv) {
         else if (strcmp(argv[i], "--verify-batch") == 0) { verify_batch = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) { prompt = argv[++i]; cli_mode = 1; }
+        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) { prompt_file = argv[++i]; use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) { raw_toks = argv[++i]; cli_mode = 1; }
         else if (strcmp(argv[i], "--reasoning-budget") == 0 && i + 1 < argc) { reasoning_budget = atoi(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--think") == 0) { reasoning_budget = -1; use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) { cli_pres_pen = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) { cli_freq_pen = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) { cli_rep_pen = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--dry-multiplier") == 0 && i + 1 < argc) { cli_dry_mult = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) { cli_temp = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) { cli_top_p = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) { cli_top_k = atoi(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) { cli_min_p = (float)atof(argv[++i]); use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { cli_seed = strtoull(argv[++i], NULL, 0); use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--out-file") == 0 && i + 1 < argc) { out_file = argv[++i]; use_direct_gen = 1; cli_mode = 1; }
+        else if (strcmp(argv[i], "--json-summary") == 0 && i + 1 < argc) { json_summary = argv[++i]; use_direct_gen = 1; cli_mode = 1; }
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) { sys_prompt = argv[++i]; use_direct_gen = 1; cli_mode = 1; }
     }
 
     if (!cli_mode) {
-        fprintf(stderr, "Usage: qwen4_host --cli [-p <prompt>] [-n <tokens>] [--reasoning-budget <N>|--think] [--verify-batch] [--no-df2|--ndraft <N>]\n");
+        fprintf(stderr, "Usage: qwen4_host --cli [-p <prompt>|--prompt-file <path>] [-n <tokens>] [--reasoning-budget <N>|--think]\n"
+                        "                  [--temp <F>] [--top-p <F>] [--top-k <K>] [--min-p <F>] [--seed <U64>]\n"
+                        "                  [--presence-penalty <F>] [--frequency-penalty <F>] [--repeat-penalty <F>] [--dry-multiplier <F>]\n"
+                        "                  [--out-file <path>] [--json-summary <path>] [--verify-batch] [--no-df2|--ndraft <N>]\n");
         return 1;
     }
 
+    if (prompt_file && prompt_file[0]) {
+        FILE * pf = fopen(prompt_file, "rb");
+        if (!pf) { fprintf(stderr, "FATAL: open --prompt-file %s: %s\n", prompt_file, strerror(errno)); return 1; }
+        fseek(pf, 0, SEEK_END);
+        long psz = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        if (psz < 0) psz = 0;
+        if (psz > 65535) psz = 65535;
+        prompt_buf = (char *) calloc(1, (size_t)psz + 1);
+        if (prompt_buf && psz > 0) {
+            size_t got = fread(prompt_buf, 1, (size_t)psz, pf);
+            prompt_buf[got] = '\0';
+        }
+        fclose(pf);
+        prompt = prompt_buf ? prompt_buf : "";
+    }
+
     q4_engine_t eng;
-    if (engine_load(&eng, q4hex, ple, skel, df2) != 0) return 1;
+    if (engine_load(&eng, q4hex, ple, skel, df2) != 0) { free(prompt_buf); return 1; }
     eng.n_draft = n_draft;
 
     if (use_direct_gen && !verify_batch && !raw_toks) {
@@ -1841,23 +2232,47 @@ int main(int argc, char ** argv) {
         int nm = 0;
         if (sys_prompt && sys_prompt[0]) { roles[nm] = "system"; contents[nm] = sys_prompt; nm++; }
         roles[nm] = "user"; contents[nm] = prompt ? prompt : "Hello!"; nm++;
-        char * chatml = (char *) calloc(1, 32768);
-        build_chatml_from_arrays(roles, contents, nm, reasoning_budget, chatml, 32767);
+        char * chatml = (char *) calloc(1, 131072);
+        build_chatml_from_arrays(roles, contents, nm, reasoning_budget, chatml, 131071);
         q4_gen_params_t gp;
         memset(&gp, 0, sizeof(gp));
-        gp.temp = cli_temp;
-        gp.top_p = cli_top_p;
-        gp.top_k = cli_top_k;
-        gp.presence_penalty = cli_pres_pen;
-        gp.repeat_penalty = cli_rep_pen;
-        gp.max_toks = n_gen;
-        gp.reasoning_budget = reasoning_budget;
+        gp.temp              = cli_temp;
+        gp.top_p             = cli_top_p;
+        gp.top_k             = cli_top_k;
+        gp.min_p             = (cli_min_p >= 0.0f) ? cli_min_p : (cli_temp > 1e-4f ? 0.05f : 0.0f);
+        gp.presence_penalty  = cli_pres_pen;
+        gp.frequency_penalty = cli_freq_pen;
+        gp.repeat_penalty    = cli_rep_pen;
+        gp.dry_multiplier    = cli_dry_mult;
+        gp.seed              = cli_seed;
+        gp.max_toks          = n_gen;
+        gp.reasoning_budget  = reasoning_budget;
+
+        cli_gen_ctx_t cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.eng               = &eng;
+        cctx.model_path        = q4hex;
+        cctx.gp                = &gp;
+        cctx.json_summary_path = json_summary;
+        if (out_file && out_file[0]) {
+            cctx.out_fp = fopen(out_file, "wb");
+            if (!cctx.out_fp) {
+                fprintf(stderr, "[Qwen4-Hex81] warn: failed to open --out-file %s: %s\n", out_file, strerror(errno));
+            }
+        }
         printf("Output: "); fflush(stdout);
-        engine_generate_direct(&eng, chatml, &gp, NULL, cli_chunk_cb, cli_timings_cb, NULL);
+        engine_generate_direct(&eng, chatml, &gp, NULL, cli_chunk_cb, cli_timings_cb, &cctx);
+        if (cctx.out_fp) {
+            fflush(cctx.out_fp);
+            fclose(cctx.out_fp);
+        }
+        fflush(stdout);
         free(chatml);
+        free(prompt_buf);
         engine_unload(&eng);
         return 0;
     }
+    free(prompt_buf);
 
     int32_t toks[4096];
     int n_prompt = 0;
@@ -2036,6 +2451,7 @@ int main(int argc, char ** argv) {
         printf("Verify DSP breakdown/step: HC=%.2fms | GDN=%.2fms | QSA=%.2fms | MoE=%.2fms | LM_Head=%.2fms | PLE_wait=%.3fms\n",
                sum_hc / d, sum_gdn / d, sum_qsa / d, sum_moe / d, sum_lm / d, sum_ple / d);
     }
+    fflush(stdout);
     engine_unload(&eng);
     return 0;
 }

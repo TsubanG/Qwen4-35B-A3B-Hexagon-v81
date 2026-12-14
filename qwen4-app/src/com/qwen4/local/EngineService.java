@@ -73,8 +73,9 @@ public class EngineService extends Service {
 
     public static native int nativeGenerate(
             byte[][] roles, byte[][] contents,
-            float temp, float topP, int topK,
-            float presencePenalty, float repeatPenalty,
+            float temp, float topP, int topK, float minP,
+            float presencePenalty, float frequencyPenalty,
+            float repeatPenalty, float dryMultiplier,
             int maxToks, int reasoningBudget,
             NativeGenCallback callback);
 
@@ -121,14 +122,17 @@ public class EngineService extends Service {
                 final float temp = data.readFloat();
                 final float topP = data.readFloat();
                 final int topK = data.readInt();
+                final float minP = data.readFloat();
                 final float presPen = data.readFloat();
+                final float freqPen = data.readFloat();
                 final float repPen = data.readFloat();
+                final float dryMult = data.readFloat();
                 final int maxToks = data.readInt();
                 final int budget = data.readInt();
                 final IBinder cb = data.readStrongBinder();
                 reply.writeNoException();
 
-                new Thread(() -> runNativeGen(roles, contents, temp, topP, topK, presPen, repPen, maxToks, budget, cb),
+                new Thread(() -> runNativeGen(roles, contents, temp, topP, topK, minP, presPen, freqPen, repPen, dryMult, maxToks, budget, cb),
                         "Qwen4GenWorker").start();
                 return true;
             }
@@ -137,15 +141,15 @@ public class EngineService extends Service {
     };
 
     private void runNativeGen(byte[][] roles, byte[][] contents,
-                              float temp, float topP, int topK,
-                              float presPen, float repPen,
+                              float temp, float topP, int topK, float minP,
+                              float presPen, float freqPen, float repPen, float dryMult,
                               int maxToks, int budget, final IBinder cb) {
         if (state != STATE_READY) {
             sendError(cb, "引擎未就绪");
             return;
         }
         try {
-            int rc = nativeGenerate(roles, contents, temp, topP, topK, presPen, repPen, maxToks, budget,
+            int rc = nativeGenerate(roles, contents, temp, topP, topK, minP, presPen, freqPen, repPen, dryMult, maxToks, budget,
                     new NativeGenCallback() {
                         @Override
                         public void onPrefill(int done, int total, double elapsedMs, double ppS) {

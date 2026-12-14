@@ -415,6 +415,24 @@ public class MainActivity extends Activity {
 
     private void handleIntent(Intent intent) {
         if (intent == null) return;
+        String mime = intent.getType();
+        if (Intent.ACTION_SEND.equals(intent.getAction())
+                && mime != null && mime.toLowerCase(Locale.US).startsWith("text/plain")) {
+            CharSequence sharedCs = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (sharedCs != null) {
+                String shared = sharedCs.toString().trim();
+                if (!shared.isEmpty() && inputEdit != null) {
+                    String existing = inputEdit.getText() != null ? inputEdit.getText().toString() : "";
+                    String merged = existing.trim().isEmpty() ? shared : (existing + "\n" + shared);
+                    inputEdit.setText(merged);
+                    inputEdit.setSelection(merged.length());
+                    inputEdit.requestFocus();
+                    refreshUiState();
+                    Toast.makeText(this, "已填入分享文本", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return;
+        }
         String action = intent.getStringExtra("cmd");
         String preset = intent.getStringExtra(EngineService.EXTRA_PRESET);
         String modelPath = intent.getStringExtra(EngineService.EXTRA_MODEL_PATH);
@@ -1438,7 +1456,9 @@ public class MainActivity extends Activity {
         } else if (engineStarting) {
             topStatusDot.setBackground(circle(pal.statusLoading, 0, 0));
             topModelLabel.setText("加载 " + tag + "…");
-            boolean showWelcome = store.active().messages.isEmpty();
+            boolean hasDraft = inputEdit != null && inputEdit.getText() != null
+                    && inputEdit.getText().toString().trim().length() > 0;
+            boolean showWelcome = store.active().messages.isEmpty() && !hasDraft;
             welcomeScroll.setVisibility(showWelcome ? View.VISIBLE : View.GONE);
             chatScroll.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
             composerWrap.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
@@ -1449,7 +1469,9 @@ public class MainActivity extends Activity {
         } else {
             topStatusDot.setBackground(circle(pal.statusIdle, 0, 0));
             topModelLabel.setText("Qwen4 · " + tag);
-            boolean showWelcome = store.active().messages.isEmpty();
+            boolean hasDraft = inputEdit != null && inputEdit.getText() != null
+                    && inputEdit.getText().toString().trim().length() > 0;
+            boolean showWelcome = store.active().messages.isEmpty() && !hasDraft;
             welcomeScroll.setVisibility(showWelcome ? View.VISIBLE : View.GONE);
             chatScroll.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
             composerWrap.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
@@ -1919,8 +1941,11 @@ public class MainActivity extends Activity {
                 data.writeFloat(store.settings.temperature);
                 data.writeFloat(store.settings.topP);
                 data.writeInt(store.settings.topK);
+                data.writeFloat(store.settings.minP);
                 data.writeFloat(store.settings.presencePenalty);
+                data.writeFloat(store.settings.frequencyPenalty);
                 data.writeFloat(store.settings.repeatPenalty);
+                data.writeFloat(store.settings.dryMultiplier);
                 data.writeInt(store.settings.maxTokens);
                 data.writeInt(store.settings.reasoningBudget);
                 data.writeStrongBinder(clientCb);
@@ -2803,6 +2828,10 @@ public class MainActivity extends Activity {
                 p -> String.format(Locale.US, "%.2f", p / 20f),
                 p -> { store.settings.topP = p / 20f; store.settings.customSampling = true; store.save(); });
 
+        addSlider(sheet, "Min-P（默认 0.05 · 0.00 关闭）", 0, 50, Math.round(store.settings.minP * 100f),
+                p -> String.format(Locale.US, "%.2f", p / 100f),
+                p -> { store.settings.minP = p / 100f; store.settings.customSampling = true; store.save(); });
+
         addSlider(sheet, "Top-K（官方默认 20）", 1, 64, store.settings.topK,
                 String::valueOf,
                 p -> { store.settings.topK = p; store.settings.customSampling = true; store.save(); });
@@ -2810,6 +2839,14 @@ public class MainActivity extends Activity {
         addSlider(sheet, "Presence Penalty（思考 0.60 / 关闭 1.50）", 0, 25, Math.round(store.settings.presencePenalty * 10f),
                 p -> String.format(Locale.US, "%.2f", p / 10f),
                 p -> { store.settings.presencePenalty = p / 10f; store.settings.customSampling = true; store.save(); });
+
+        addSlider(sheet, "Frequency Penalty（默认 0.00）", 0, 20, Math.round(store.settings.frequencyPenalty * 20f),
+                p -> String.format(Locale.US, "%.2f", p / 20f),
+                p -> { store.settings.frequencyPenalty = p / 20f; store.settings.customSampling = true; store.save(); });
+
+        addSlider(sheet, "DRY 序列防复读（默认 0.80 · 0.00 关闭）", 0, 30, Math.round(store.settings.dryMultiplier * 10f),
+                p -> String.format(Locale.US, "%.2f", p / 10f),
+                p -> { store.settings.dryMultiplier = p / 10f; store.settings.customSampling = true; store.save(); });
 
         addSlider(sheet, "Repeat Penalty（官方默认 1.00）", 0, 25, Math.round((store.settings.repeatPenalty - 1.0f) * 50f),
                 p -> String.format(Locale.US, "%.2f", 1.0f + p / 50f),

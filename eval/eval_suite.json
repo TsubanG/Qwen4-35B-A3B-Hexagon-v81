@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "description": "Zero-PII multi-task evaluation and regression suite for Qwen4-35B-A3B Hexagon v81 engine.",
+  "presets": {
+    "off": {
+      "label": "Thinking OFF (effort=off)",
+      "reasoning_budget": 0,
+      "temp": 0.70,
+      "top_p": 0.80,
+      "top_k": 20,
+      "min_p": 0.05,
+      "presence_penalty": 1.50,
+      "frequency_penalty": 0.0,
+      "repeat_penalty": 1.00,
+      "dry_multiplier": 0.80,
+      "max_tokens": 2048
+    },
+    "low": {
+      "label": "Thinking LOW (budget=256)",
+      "reasoning_budget": 256,
+      "temp": 1.00,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.05,
+      "presence_penalty": 0.60,
+      "frequency_penalty": 0.0,
+      "repeat_penalty": 1.00,
+      "dry_multiplier": 0.80,
+      "max_tokens": 2048
+    },
+    "std": {
+      "label": "Thinking STD (budget=512)",
+      "reasoning_budget": 512,
+      "temp": 1.00,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.05,
+      "presence_penalty": 0.60,
+      "frequency_penalty": 0.0,
+      "repeat_penalty": 1.00,
+      "dry_multiplier": 0.80,
+      "max_tokens": 2048
+    },
+    "high": {
+      "label": "Thinking HIGH (budget=1536)",
+      "reasoning_budget": 1536,
+      "temp": 1.00,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.05,
+      "presence_penalty": 0.60,
+      "frequency_penalty": 0.0,
+      "repeat_penalty": 1.00,
+      "dry_multiplier": 0.80,
+      "max_tokens": 3072
+    }
+  },
+  "tasks": [
+    {
+      "id": "pelican_svg",
+      "name": "Pelican Riding a Bicycle SVG",
+      "category": "svg_codegen",
+      "prompt": "写一个鹈鹕骑自行车的SVG",
+      "default_presets": ["off", "std", "high"],
+      "validator": {
+        "type": "svg_xml",
+        "min_elements": 5,
+        "require_svg_closure": true,
+        "require_valid_xml": true
+      }
+    },
+    {
+      "id": "jp_to_cn_long",
+      "name": "Long Japanese to Chinese Translation",
+      "category": "translation",
+      "prompt": "请将下面这段日语文章完整、准确地翻译成自然流畅的中文，不要省略技术细节：\n\n近年、スマートフォン向けのオンデバイス大規模言語モデル（LLM）推論技術は急速な進歩を遂げている。従来はクラウドサーバー上の巨大なGPUクラスターでのみ実行可能であった数百億パラメータ規模のモデルが、混合エキスパート（MoE）アーキテクチャや低ビット量子化、さらにモバイルSoCに内蔵された専用NPUの活用によって、ネットワーク接続なしで手元の端末上で動作するようになってきた。\n\n特に注目されているのが、メモリアクセス帯域の制約を克服するためのハードウェア協調設計である。モバイル端末では、メインメモリであるLPDDR5Xの帯域幅がデコード速度の主要なボトルネックとなるため、トークンごとに活性化されるパラメータ数を抑えつつ、オンチップSRAMへの非同期DMA転送と行列演算をパイプライン並列化する手法が不可欠となる。また、投機的デコーディングを組み合わせることで、1回の検証ステップで複数トークンを一括生成し、出力品質を損なうことなく体感速度を大幅に引き上げることが可能になる。プライバシー保護と低遅延応答の両立という観点から、完全オフライン推論の重要性は今後さらに高まっていくと考えられる。",
+      "default_presets": ["std"],
+      "validator": {
+        "type": "zh_translation",
+        "min_cjk_chars": 120,
+        "max_kana_ratio": 0.12,
+        "forbid_refusal": true,
+        "expected_concepts": ["手机", "终端", "离线", "隐私", "内存", "带宽", "推理", "模型", "量子化", "量化", "专家", "投机", "推测"]
+      }
+    },
+    {
+      "id": "python_lru",
+      "name": "Python O(1) LRU Cache",
+      "category": "coding",
+      "prompt": "请用 Python 实现一个 O(1) 的 LRU 缓存，要求支持 get 和 put 方法，写出完整代码。",
+      "default_presets": ["std"],
+      "validator": {
+        "type": "code_fence",
+        "languages": ["python", "py", ""],
+        "required_substrings": ["class", "get", "put"],
+        "require_closed_fence": true
+      }
+    },
+    {
+      "id": "md_table",
+      "name": "Mobile SoC Markdown Comparison Table",
+      "category": "markdown",
+      "prompt": "用 Markdown 表格对比 Snapdragon 8 Elite Gen 5、Apple A19 Pro 和 Dimensity 9500 在 CPU、GPU、NPU、内存带宽、制程五个维度的特点。",
+      "default_presets": ["std"],
+      "validator": {
+        "type": "md_table",
+        "min_columns": 5,
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "riddle_math",
+      "name": "Sphinx Riddle (Concise Answer)",
+      "category": "reasoning",
+      "prompt": "什么东西早上四条腿，中午两条腿，晚上三条腿？简短回答。",
+      "default_presets": ["std"],
+      "validator": {
+        "type": "contains_any",
+        "keywords": ["人"]
+      }
+    }
+  ]
+}

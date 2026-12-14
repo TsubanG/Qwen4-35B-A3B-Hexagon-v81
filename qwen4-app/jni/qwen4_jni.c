@@ -17,8 +17,9 @@ extern int qwen4_native_load(const char * q4hex_path, const char * ple_path,
 extern void qwen4_native_unload(void);
 extern void qwen4_native_abort(void);
 extern int qwen4_native_generate(const char * const * roles, const char * const * contents, int n_msgs,
-                                 float temp, float top_p, int top_k,
-                                 float presence_penalty, float repeat_penalty,
+                                 float temp, float top_p, int top_k, float min_p,
+                                 float presence_penalty, float frequency_penalty,
+                                 float repeat_penalty, float dry_multiplier,
                                  int max_toks, int reasoning_budget,
                                  q4_prefill_cb_t on_prefill,
                                  q4_chunk_cb_t on_chunk, q4_timings_cb_t on_timings, void * ctx);
@@ -176,8 +177,9 @@ JNIEXPORT jint JNICALL
 Java_com_qwen4_local_EngineService_nativeGenerate(
         JNIEnv *env, jclass clazz,
         jobjectArray jRoles, jobjectArray jContents,
-        jfloat temp, jfloat topP, jint topK,
-        jfloat presencePenalty, jfloat repeatPenalty,
+        jfloat temp, jfloat topP, jint topK, jfloat minP,
+        jfloat presencePenalty, jfloat frequencyPenalty,
+        jfloat repeatPenalty, jfloat dryMultiplier,
         jint maxToks, jint reasoningBudget,
         jobject jCallback) {
     (void)clazz;
@@ -216,8 +218,9 @@ Java_com_qwen4_local_EngineService_nativeGenerate(
 
     int rc = qwen4_native_generate(
             (const char * const *)roles, (const char * const *)contents, n,
-            (float)temp, (float)topP, (int)topK,
-            (float)presencePenalty, (float)repeatPenalty,
+            (float)temp, (float)topP, (int)topK, (float)minP,
+            (float)presencePenalty, (float)frequencyPenalty,
+            (float)repeatPenalty, (float)dryMultiplier,
             (int)maxToks, (int)reasoningBudget,
             jni_prefill_cb, jni_chunk_cb, jni_timings_cb, &ctx);
 
