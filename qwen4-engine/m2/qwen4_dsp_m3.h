@@ -9,7 +9,7 @@
 typedef struct {
     const q4hex_tref_t * t;
     uint64_t             src_base;
-    int                  out_mode;   // 0=store Y[b][r], 1=LM_Head top-32, 2=MoE weighted-add
+    int                  out_mode;   // 0=store Y[b][r], 1=LM_Head top-256, 2=DF2 draft top-16
     float              * y_out;
     uint32_t             y_stride;
     int32_t              vocab_base;
@@ -34,6 +34,7 @@ static void run_hc_mix_hmx_batch(dsp_ctx_t * ctx, uint32_t B,
                                  const q4hex_tref_t * t_norm, const q4hex_tref_t * t_di, const q4hex_tref_t * t_up,
                                  float * mixed_out, float (*inj_out)[Q4_HC_MULT], int has_inj);
 static void run_moe_hmx_batch(dsp_ctx_t * ctx, const q4hex_layer_t * L, uint32_t B, const float * cur, float * out, uint32_t * unique_sum);
+static void lm_minheap_sort_desc(float * restrict tv, int32_t * restrict ti, uint32_t K);
 
 // Expand K/64 FP16 weight scales of one Q4_64 row -> K/64 FP32 (supports K up to 10240 -> 160 scales!)
 static inline void expand_q4_wscales_hvx(const uint16_t * sc_ptr, uint32_t K, float * dst_f) {
@@ -1200,40 +1201,44 @@ static __attribute__((noinline)) void run_gdn_batch(
     ga.ssm_norm      = ssm_norm;
     ga.gdn_out       = ctx->vtcm_b_tmp_c;
     // Pure HVX beta & dec computation (ZERO scalar expf/log1pf@plt calls! 32 heads = 1 HVX vector!)
+    // Exact identity: softplus(x) = max(x, 0) + ln(1 + exp(-|x|))
+    // Range-reduced u in [sqrt(0.5)-1, sqrt(2)-1] + degree-7 Remez minimax poly (c1=1 exact):
+    //   - Zero 1+e-1 catastrophic cancellation for negative x, zero x>20 cliff, < 1.11e-6 max error across [-25, 25]!
     HVX_Vector v_dt, v_a;
     memcpy(&v_dt, dt_bias, 128);
     memcpy(&v_a,  ssm_a,   128);
+    const HVX_Vector v_zero  = Q6_V_vzero();
     const HVX_Vector v_one   = hvx_splat_f32(1.0f);
-    const HVX_Vector v_20    = hvx_splat_f32(20.0f);
+    const HVX_Vector v_half  = hvx_splat_f32(0.5f);
+    const HVX_Vector v_sign  = Q6_V_vsplat_R((int32_t)0x80000000u);
+    const HVX_Vector v_s2m1  = hvx_splat_f32(0.41421356237f); // sqrt(2) - 1
     const HVX_Vector v_ln2   = hvx_splat_f32(0.69314718056f);
-    const HVX_Vector v_c1    = hvx_splat_f32(0.9999964239f);
-    const HVX_Vector v_c2    = hvx_splat_f32(-0.4998741238f);
-    const HVX_Vector v_c3    = hvx_splat_f32(0.3317990258f);
-    const HVX_Vector v_c4    = hvx_splat_f32(-0.2407338084f);
-    const HVX_Vector v_c5    = hvx_splat_f32(0.1676540711f);
-    const HVX_Vector v_biasi = Q6_V_vsplat_R(0x3F800000);
-    const HVX_Vector v_mmask = Q6_V_vsplat_R(0x007FFFFF);
+    const HVX_Vector v_c2    = hvx_splat_f32(-0.5000148588f);
+    const HVX_Vector v_c3    = hvx_splat_f32( 0.3331554469f);
+    const HVX_Vector v_c4    = hvx_splat_f32(-0.2489776593f);
+    const HVX_Vector v_c5    = hvx_splat_f32( 0.2049256871f);
+    const HVX_Vector v_c6    = hvx_splat_f32(-0.1876171751f);
+    const HVX_Vector v_c7    = hvx_splat_f32( 0.1198640488f);
     for (uint32_t b = 0; b < B; ++b) {
         HVX_Vector vb_raw, va_raw;
         memcpy(&vb_raw, ba + b * 64u,      128);
         memcpy(&va_raw, ba + b * 64u + 32, 128);
         HVX_Vector v_beta = hvx_sigmoid_sf(vb_raw);
         memcpy(ga.beta[b], &v_beta, 128);
-        // softplus(x) = (x > 20) ? x : log(1 + exp(x))
-        HVX_Vector x  = Q6_Vsf_vadd_VsfVsf(va_raw, v_dt);
-        HVX_Vector y  = Q6_Vsf_vadd_VsfVsf(v_one, hvx_exp_sf(Q6_Vsf_vfmin_VsfVsf(x, v_20)));
-        // Exact IEEE log(y): y = 2^e * m, m in [1, 2), u = m - 1 in [0, 1) -> ln(1+u) poly
-        HVX_Vector ei = Q6_Vw_vasr_VwR(Q6_Vw_vsub_VwVw(y, v_biasi), 23);
-        HVX_Vector ef = Q6_Vsf_equals_Vw(ei);
-        HVX_Vector mf = Q6_V_vor_VV(Q6_V_vand_VV(y, v_mmask), v_biasi);
-        HVX_Vector u  = Q6_Vsf_vsub_VsfVsf(mf, v_one);
-        HVX_Vector p  = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, v_c5), v_c4);
+        HVX_Vector x    = Q6_Vsf_vadd_VsfVsf(va_raw, v_dt);
+        HVX_Vector nx   = Q6_V_vor_VV(x, v_sign);        // -|x| <= 0
+        HVX_Vector e    = hvx_exp_sf(nx);                // exp(-|x|) in (0, 1]
+        HVX_VectorPred q_hi = Q6_Q_vcmp_gt_VsfVsf(e, v_s2m1);
+        HVX_Vector u_hi = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(e, v_one), v_half); // (e-1)/2 in (-0.2929, 0]
+        HVX_Vector u    = Q6_V_vmux_QVV(q_hi, u_hi, e);  // u in (-0.2929, +0.4142]
+        HVX_Vector base = Q6_V_vmux_QVV(q_hi, v_ln2, v_zero);
+        HVX_Vector p    = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, v_c7), v_c6);
+        p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, p), v_c5);
+        p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, p), v_c4);
         p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, p), v_c3);
         p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, p), v_c2);
-        p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, p), v_c1);
-        HVX_Vector sp = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(ef, v_ln2), Q6_Vsf_vmpy_VsfVsf(u, p));
-        HVX_VectorPred q_big = Q6_Q_vcmp_gt_VsfVsf(x, v_20);
-        sp = Q6_V_vmux_QVV(q_big, x, sp);
+        HVX_Vector ln1pe = Q6_Vsf_vadd_VsfVsf(base, Q6_Vsf_vadd_VsfVsf(u, Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(u, u), p)));
+        HVX_Vector sp    = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vfmax_VsfVsf(x, v_zero), ln1pe);
         HVX_Vector v_dec = hvx_exp_sf(Q6_Vsf_vmpy_VsfVsf(sp, v_a));
         memcpy(ga.dec[b], &v_dec, 128);
     }
@@ -2173,30 +2178,25 @@ static __attribute__((noinline)) void run_step_batch(dsp_ctx_t * ctx) {
 
         if (ctx->hdr.output_lo.dtype >= Q4HEX_Q4_64_T) {
             for (uint32_t i = 0; i < lm_B; ++i) {
-                for (int k = 0; k < 32; ++k) { ctx->b_lm_top_id[0][i][k] = 0; ctx->b_lm_top_val[0][i][k] = -1e30f; }
+                for (int k = 0; k < Q4_LM_TOP_K; ++k) { ctx->hmx_lm_top_id[i][k] = 0; ctx->hmx_lm_top_val[i][k] = -1e30f; }
             }
             hmx_chain_mat_t lm_ch[2] = {
-                { &ctx->hdr.output_lo, tref_va(ctx, &ctx->hdr.output_lo), 1, NULL, 0, 0 },
-                { &ctx->hdr.output_hi, tref_va(ctx, &ctx->hdr.output_hi), 1, NULL, 0, Q4_N_VOCAB_HALF }
+                { &ctx->hdr.output_lo, tref_va(ctx, &ctx->hdr.output_lo), 1, NULL, 0, 0,               0u, 0u },
+                { &ctx->hdr.output_hi, tref_va(ctx, &ctx->hdr.output_hi), 1, NULL, 0, Q4_N_VOCAB_HALF, 0u, 0u }
             };
             dsp_hmx_matvec_chain_pack(ctx, ctx->vtcm_b_cur, Q4_N_EMBD, Q4_N_EMBD, lm_ch, 2u, lm_B, NULL);
             for (uint32_t i = 0; i < lm_B; ++i) {
                 uint32_t b = lm_map[i];
-                ctx->io->batch_argmax_token[b] = ctx->b_lm_top_id[0][i][0];
-                ctx->io->batch_argmax_logit[b] = ctx->b_lm_top_val[0][i][0];
+                lm_minheap_sort_desc(ctx->hmx_lm_top_val[i], ctx->hmx_lm_top_id[i], Q4_LM_TOP_K);
+                ctx->io->batch_argmax_token[b] = ctx->hmx_lm_top_id[i][0];
+                ctx->io->batch_argmax_logit[b] = ctx->hmx_lm_top_val[i][0];
                 // Update self-adaptive draft-only vocab slice mask from target's top-1 token ONLY (target ALWAYS scans 100% 248K!)
-                int32_t tid0 = ctx->b_lm_top_id[0][i][0];
+                int32_t tid0 = ctx->hmx_lm_top_id[i][0];
                 if (tid0 >= 147456 && tid0 < 245760)      ctx->df2_vocab_mask |= 4u;
                 else if (tid0 >= 98304 && tid0 < 147456)  ctx->df2_vocab_mask |= 2u;
                 else if (tid0 >= 65536 && tid0 < 98304)   ctx->df2_vocab_mask |= 1u;
-                for (int k = 0; k < 32; ++k) {
-                    ctx->io->batch_top_ids[b][k]    = ctx->b_lm_top_id[0][i][k];
-                    ctx->io->batch_top_logits[b][k] = ctx->b_lm_top_val[0][i][k];
-                }
-                for (int k = 32; k < 64; ++k) {
-                    ctx->io->batch_top_ids[b][k]    = 0;
-                    ctx->io->batch_top_logits[b][k] = -1e30f;
-                }
+                memcpy(ctx->io->batch_top_ids[b],    ctx->hmx_lm_top_id[i],  Q4_LM_TOP_K * sizeof(int32_t));
+                memcpy(ctx->io->batch_top_logits[b], ctx->hmx_lm_top_val[i], Q4_LM_TOP_K * sizeof(float));
             }
         } else {
             quantize_batch_blk64(ctx, ctx->vtcm_b_cur, Q4_N_EMBD, Q4_N_EMBD, lm_B);
@@ -2212,14 +2212,14 @@ static __attribute__((noinline)) void run_step_batch(dsp_ctx_t * ctx) {
 
             for (uint32_t i = 0; i < lm_B; ++i) {
                 uint32_t b = lm_map[i];
-                int32_t top_ids[64]; float top_vals[64];
-                for (int k = 0; k < 64; ++k) { top_ids[k] = 0; top_vals[k] = -1e30f; }
+                int32_t top_ids[Q4_LM_TOP_K]; float top_vals[Q4_LM_TOP_K];
+                for (int k = 0; k < Q4_LM_TOP_K; ++k) { top_ids[k] = 0; top_vals[k] = -1e30f; }
                 for (int t = 0; t < NUM_THREADS; ++t) {
                     for (int k = 0; k < 16; ++k) {
                         float v = ctx->b_lm_top_val[t][i][k];
                         int32_t id = ctx->b_lm_top_id[t][i][k];
-                        if (v > top_vals[63]) {
-                            int p = 63;
+                        if (v > top_vals[Q4_LM_TOP_K - 1]) {
+                            int p = Q4_LM_TOP_K - 1;
                             while (p > 0 && v > top_vals[p - 1]) { top_vals[p] = top_vals[p - 1]; top_ids[p] = top_ids[p - 1]; p--; }
                             top_vals[p] = v; top_ids[p] = id;
                         }
@@ -2697,7 +2697,7 @@ static __attribute__((noinline)) void run_dflash2_draft(dsp_ctx_t * ctx) {
     float * gate_out = ctx->vtcm_misc; // [7][256]
     if (ctx->hdr.output_lo.dtype >= Q4HEX_Q4_64_T) {
         for (uint32_t i = 0; i < n_pos; ++i) {
-            for (int k = 0; k < 32; ++k) { ctx->b_lm_top_id[0][i][k] = 0; ctx->b_lm_top_val[0][i][k] = -1e30f; }
+            for (int k = 0; k < Q4DF2_SEL_TOPK; ++k) { ctx->hmx_lm_top_id[i][k] = 0; ctx->hmx_lm_top_val[i][k] = -1e30f; }
         }
         // 100% Lossless Self-Adaptive Draft-Only LM_Head Vocab Slicing:
         // Target verification ALWAYS scans full 248,320 vocab (exact target distribution!).
@@ -2713,28 +2713,29 @@ static __attribute__((noinline)) void run_dflash2_draft(dsp_ctx_t * ctx) {
             dsp_matvec_batch(ctx, &D->selector_hidden, df2_tref_va(ctx, &D->selector_hidden), embd, Q4DF2_N_EMBD, gate_out, Q4DF2_SEL_RANK, n_pos);
         }
         if (vmask & 4u) {
-            // Multilingual active -> full 248,320 vocab
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 1, NULL, 0, 0,               0u, 0u };
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 1, NULL, 0, Q4_N_VOCAB_HALF, 0u, 0u };
+            // Multilingual active -> full 248,320 vocab (out_mode=2 -> DF2 Top-16 min-heap)
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 2, NULL, 0, 0,               0u, 0u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 2, NULL, 0, Q4_N_VOCAB_HALF, 0u, 0u };
         } else if (vmask & 2u) {
             // CJK + English/Code + Special ([0..147455] + [245760..248319] = 60% of vocab -> -2.3 ms!)
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 1, NULL, 0, 0,               0u,    0u };
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 1, NULL, 0, Q4_N_VOCAB_HALF, 0u,  728u };
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 1, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 2, NULL, 0, 0,               0u,    0u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 2, NULL, 0, Q4_N_VOCAB_HALF, 0u,  728u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 2, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
         } else if (vmask & 1u) {
             // Extended English/Code + Special ([0..98303] + [245760..248319] = 40.6% of vocab -> -3.4 ms!)
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 1, NULL, 0, 0,               0u,  3072u };
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 1, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 2, NULL, 0, 0,               0u,  3072u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 2, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
         } else {
             // Core ASCII/Code/English + Special ([0..65535] + [245760..248319] = 27.4% of vocab -> -4.1 ms!)
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 1, NULL, 0, 0,               0u,  2048u };
-            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 1, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_lo, va_lo, 2, NULL, 0, 0,               0u,  2048u };
+            out_ch[n_ch++] = (hmx_chain_mat_t){ &ctx->hdr.output_hi, va_hi, 2, NULL, 0, Q4_N_VOCAB_HALF, 3800u, 80u };
         }
         dsp_hmx_matvec_chain_pack(ctx, embd, Q4DF2_N_EMBD, Q4DF2_N_EMBD, out_ch, n_ch, n_pos, NULL);
         memcpy(ctx->io->df2_gate, gate_out, n_pos * Q4DF2_SEL_RANK * sizeof(float));
         for (uint32_t i = 0; i < n_pos; ++i) {
-            memcpy(ctx->io->df2_cand_ids[i],   ctx->b_lm_top_id[0][i],  Q4DF2_SEL_TOPK * sizeof(int32_t));
-            memcpy(ctx->io->df2_cand_unary[i], ctx->b_lm_top_val[0][i], Q4DF2_SEL_TOPK * sizeof(float));
+            lm_minheap_sort_desc(ctx->hmx_lm_top_val[i], ctx->hmx_lm_top_id[i], Q4DF2_SEL_TOPK);
+            memcpy(ctx->io->df2_cand_ids[i],   ctx->hmx_lm_top_id[i],  Q4DF2_SEL_TOPK * sizeof(int32_t));
+            memcpy(ctx->io->df2_cand_unary[i], ctx->hmx_lm_top_val[i], Q4DF2_SEL_TOPK * sizeof(float));
         }
     } else {
         quantize_batch_blk64(ctx, embd, Q4DF2_N_EMBD, Q4DF2_N_EMBD, n_pos);

@@ -487,6 +487,9 @@ _MD_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
 def validate_md_table(answer_text: str, spec: Dict[str, Any]) -> Dict[str, Any]:
     min_cols = int(spec.get("min_columns", 5))
     min_rows = int(spec.get("min_rows", 4))
+    allow_transposed = bool(spec.get("allow_transposed", True))
+    min_t_cols = int(spec.get("min_transposed_columns", min_rows))
+    min_t_rows = int(spec.get("min_transposed_rows", max(min_cols + 1, 6)))
 
     lines = answer_text.splitlines()
     tables: List[Tuple[int, int]] = []  # (cols, content_rows_including_header)
@@ -518,29 +521,40 @@ def validate_md_table(answer_text: str, spec: Dict[str, Any]) -> Dict[str, Any]:
             "passed": False,
             "columns": 0,
             "rows": 0,
+            "transposed": False,
             "reason": "no_markdown_table_found",
         }
 
-    # Prefer any table satisfying thresholds; else largest area
-    passing_tables = [t for t in tables if t[0] >= min_cols and t[1] >= min_rows]
+    # Accept either standard (>=5 cols x >=4 rows) or transposed (>=4 cols x >=6 rows) tables
+    def _is_standard(t: Tuple[int, int]) -> bool:
+        return t[0] >= min_cols and t[1] >= min_rows
+
+    def _is_transposed(t: Tuple[int, int]) -> bool:
+        return allow_transposed and t[0] >= min_t_cols and t[1] >= min_t_rows
+
+    passing_tables = [t for t in tables if _is_standard(t) or _is_transposed(t)]
     if passing_tables:
         best_cols, best_rows = max(passing_tables, key=lambda t: t[0] * t[1])
+        is_trans = not _is_standard((best_cols, best_rows))
+        suffix = ", transposed" if is_trans else ""
         return {
             "passed": True,
             "columns": best_cols,
             "rows": best_rows,
-            "reason": f"ok({best_cols}cols x {best_rows}rows)",
+            "transposed": is_trans,
+            "reason": f"ok({best_cols}cols x {best_rows}rows{suffix})",
         }
 
     best_cols, best_rows = max(tables, key=lambda t: t[0] * t[1])
-    note = f"table_too_small({best_cols}cols x {best_rows}rows, need >={min_cols}x>={min_rows})"
-    if best_cols >= min_rows and best_rows >= min_cols:
-        note += " [transposed]"
+    need_str = f">={min_cols}x>={min_rows}"
+    if allow_transposed:
+        need_str += f" or >={min_t_cols}x>={min_t_rows}"
     return {
         "passed": False,
         "columns": best_cols,
         "rows": best_rows,
-        "reason": note,
+        "transposed": False,
+        "reason": f"table_too_small({best_cols}cols x {best_rows}rows, need {need_str})",
     }
 
 

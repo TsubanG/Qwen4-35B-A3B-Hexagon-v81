@@ -42,6 +42,7 @@
 // Batched verify & DFlash-2 constants
 #define Q4_MAX_BATCH       24
 #define Q4_MAX_SPEC_BATCH  8
+#define Q4_LM_TOP_K        256
 #define Q4DF2_MAGIC        0x32464434u // "4DF2"
 #define Q4DF2_VERSION      1u
 #define Q4DF2_N_LAYERS     5
@@ -276,8 +277,8 @@ typedef struct {
     int32_t  top_k;
     int32_t  argmax_token;
     float    argmax_logit;
-    int32_t  top_ids[64];
-    float    top_logits[64];
+    int32_t  top_ids[Q4_LM_TOP_K];
+    float    top_logits[Q4_LM_TOP_K];
 
     // PMU & timing telemetry from DSP (microseconds per component!)
     uint64_t total_us;
@@ -305,8 +306,8 @@ typedef struct {
     // Outputs for STEP_BATCH (per token b = 0..batch_n-1)
     int32_t  batch_argmax_token[Q4_MAX_BATCH];
     float    batch_argmax_logit[Q4_MAX_BATCH];
-    int32_t  batch_top_ids[Q4_MAX_BATCH][64];
-    float    batch_top_logits[Q4_MAX_BATCH][64];
+    int32_t  batch_top_ids[Q4_MAX_BATCH][Q4_LM_TOP_K];
+    float    batch_top_logits[Q4_MAX_BATCH][Q4_LM_TOP_K];
 
     // Outputs for DFLASH2_DRAFT (for positions 1..7 -> indices 0..6)
     int32_t  df2_cand_ids[Q4DF2_BLOCK_SIZE - 1][Q4DF2_SEL_TOPK];

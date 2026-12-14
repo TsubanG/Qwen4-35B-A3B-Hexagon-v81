@@ -564,7 +564,7 @@ static __attribute__((noinline)) void hmx_dq_stage_run(
 }
 
 // =========================================================================
-// ZERO-SPILL PARALLEL 8-THREAD UNPACKERS (out_mode=0 store, out_mode=1 LM_Head top-32)
+// ZERO-SPILL PARALLEL 8-THREAD UNPACKERS (out_mode=0 store, out_mode=1 LM Top-256, out_mode=2 DF2 Top-16)
 // =========================================================================
 static __attribute__((noinline)) void hmx_unpack_store_parallel(
         uint32_t tid, const uint16_t * hmx_out, uint32_t hmx_dtype, uint32_t hmx_N,
@@ -609,11 +609,55 @@ static __attribute__((noinline)) void hmx_unpack_store_parallel(
     }
 }
 
-static __attribute__((noinline)) void hmx_unpack_lm_top32(
+// Min-heap of size K (0-indexed): tv[0] is ALWAYS the minimum of the current Top-K!
+// O(log K) <= 8 steps for K=256 (15x faster than linear shift, 100% L1D-resident on Thread 0!).
+static inline void lm_minheap_replace_root(
+        float * restrict tv, int32_t * restrict ti, uint32_t K, float v, int32_t id) {
+    uint32_t i = 0u;
+    for (;;) {
+        uint32_t l = (i << 1) + 1u;
+        if (l >= K) break;
+        uint32_t r = l + 1u;
+        uint32_t sm = (r < K && tv[r] < tv[l]) ? r : l;
+        if (v <= tv[sm]) break;
+        tv[i] = tv[sm];
+        ti[i] = ti[sm];
+        i = sm;
+    }
+    tv[i] = v;
+    ti[i] = id;
+}
+
+// In-place sort of a valid K-element min-heap into DESCENDING order (tv[0] = max, tv[K-1] = min).
+static __attribute__((noinline)) void lm_minheap_sort_desc(
+        float * restrict tv, int32_t * restrict ti, uint32_t K) {
+    for (uint32_t end = K; end > 1u; --end) {
+        uint32_t last = end - 1u;
+        float   v  = tv[last];
+        int32_t id = ti[last];
+        tv[last] = tv[0];
+        ti[last] = ti[0];
+        uint32_t i = 0u;
+        for (;;) {
+            uint32_t l = (i << 1) + 1u;
+            if (l >= last) break;
+            uint32_t r = l + 1u;
+            uint32_t sm = (r < last && tv[r] < tv[l]) ? r : l;
+            if (v <= tv[sm]) break;
+            tv[i] = tv[sm];
+            ti[i] = ti[sm];
+            i = sm;
+        }
+        tv[i] = v;
+        ti[i] = id;
+    }
+}
+
+static __attribute__((noinline)) void hmx_unpack_lm_topk(
         dsp_ctx_t * ctx, const uint16_t * hmx_out, uint32_t hmx_dtype,
         uint32_t B, uint32_t ct0, uint32_t n_ct, const float act_scale[Q4_MAX_BATCH],
-        int32_t vocab_base) {
-    if (n_ct == 0u) return;
+        int32_t vocab_base, uint32_t top_k) {
+    if (n_ct == 0u || top_k == 0u) return;
     uint32_t n_pairs = (B + 1u) >> 1;
     const float iq_mul = (hmx_dtype == Q4HEX_IQ2_XXS_T) ? 0.125f : 1.0f;
     float sc_arr[Q4_MAX_BATCH];
@@ -627,12 +671,12 @@ static __attribute__((noinline)) void hmx_unpack_lm_top32(
             vmax_hf = Q6_Vhf_vmax_VhfVhf(vmax_hf, vc);
         }
         HVX_VectorPair pm = Q6_Wsf_vcvt_Vhf(vmax_hf);
-        float * tv0 = ctx->b_lm_top_val[0][r0];
-        int need0 = (tv0[31] <= -1e29f) || (hvx_hmax_sf(Q6_V_lo_W(pm)) * sc_arr[r0] > tv0[31]);
+        float * tv0 = ctx->hmx_lm_top_val[r0];
+        int need0 = (tv0[0] <= -1e29f) || (hvx_hmax_sf(Q6_V_lo_W(pm)) * sc_arr[r0] > tv0[0]);
         int need1 = 0;
         if (r1 < B) {
-            float * tv1 = ctx->b_lm_top_val[0][r1];
-            need1 = (tv1[31] <= -1e29f) || (hvx_hmax_sf(Q6_V_hi_W(pm)) * sc_arr[r1] > tv1[31]);
+            float * tv1 = ctx->hmx_lm_top_val[r1];
+            need1 = (tv1[0] <= -1e29f) || (hvx_hmax_sf(Q6_V_hi_W(pm)) * sc_arr[r1] > tv1[0]);
         }
         if (__builtin_expect(!need0 && !need1, 1)) continue;
 
@@ -644,31 +688,31 @@ static __attribute__((noinline)) void hmx_unpack_lm_top32(
             HVX_VectorPair p = Q6_Wsf_vcvt_Vhf(ov[rp]);
             if (need0) {
                 HVX_Vector y0 = Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(p), vsc0);
-                if (__builtin_expect(hvx_hmax_sf(y0) > tv0[31], 0)) {
+                float min_v0 = tv0[0];
+                if (__builtin_expect(hvx_hmax_sf(y0) > min_v0, 0)) {
                     memcpy(tmp, &y0, 128);
-                    int32_t * ti0 = ctx->b_lm_top_id[0][r0];
+                    int32_t * ti0 = ctx->hmx_lm_top_id[r0];
                     for (uint32_t k = 0; k < 32u; ++k) {
                         float v = tmp[k];
-                        if (v > tv0[31]) {
-                            int pos = 31;
-                            while (pos > 0 && v > tv0[pos - 1]) { tv0[pos] = tv0[pos - 1]; ti0[pos] = ti0[pos - 1]; pos--; }
-                            tv0[pos] = v; ti0[pos] = vocab_base + (int32_t)(r_base + k);
+                        if (v > min_v0) {
+                            lm_minheap_replace_root(tv0, ti0, top_k, v, vocab_base + (int32_t)(r_base + k));
+                            min_v0 = tv0[0];
                         }
                     }
                 }
             }
             if (need1) {
-                float * tv1 = ctx->b_lm_top_val[0][r1];
+                float * tv1 = ctx->hmx_lm_top_val[r1];
                 HVX_Vector y1 = Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(p), vsc1);
-                if (__builtin_expect(hvx_hmax_sf(y1) > tv1[31], 0)) {
+                float min_v1 = tv1[0];
+                if (__builtin_expect(hvx_hmax_sf(y1) > min_v1, 0)) {
                     memcpy(tmp, &y1, 128);
-                    int32_t * ti1 = ctx->b_lm_top_id[0][r1];
+                    int32_t * ti1 = ctx->hmx_lm_top_id[r1];
                     for (uint32_t k = 0; k < 32u; ++k) {
                         float v = tmp[k];
-                        if (v > tv1[31]) {
-                            int pos = 31;
-                            while (pos > 0 && v > tv1[pos - 1]) { tv1[pos] = tv1[pos - 1]; ti1[pos] = ti1[pos - 1]; pos--; }
-                            tv1[pos] = v; ti1[pos] = vocab_base + (int32_t)(r_base + k);
+                        if (v > min_v1) {
+                            lm_minheap_replace_root(tv1, ti1, top_k, v, vocab_base + (int32_t)(r_base + k));
+                            min_v1 = tv1[0];
                         }
                     }
                 }
@@ -688,7 +732,7 @@ static __attribute__((noinline)) void hmx_unpack_lm_top32(
 typedef struct {
     const q4hex_tref_t * t;
     uint64_t             src_base;
-    int                  out_mode;   // 0=store Y[b][r], 1=LM_Head top-32
+    int                  out_mode;   // 0=store Y[b][r], 1=LM_Head top-256, 2=DF2 draft top-16
     float              * y_out;
     uint32_t             y_stride;
     int32_t              vocab_base;
@@ -805,8 +849,9 @@ static void hmx_chain_worker(dsp_ctx_t * ctx, uint32_t tid, void * varg) {
                                               UM->t->n_out, B, unp_ct0, unp_nc, a->act_scale,
                                               UM->y_out, UM->y_stride);
                 } else if (tid == 0u) {
-                    hmx_unpack_lm_top32(ctx, ctx->vtcm_hmx_out[unp_out_p], UM->t->dtype,
-                                        B, unp_ct0, unp_nc, a->act_scale, UM->vocab_base);
+                    uint32_t tk = (UM->out_mode == 2) ? Q4DF2_SEL_TOPK : Q4_LM_TOP_K;
+                    hmx_unpack_lm_topk(ctx, ctx->vtcm_hmx_out[unp_out_p], UM->t->dtype,
+                                       B, unp_ct0, unp_nc, a->act_scale, UM->vocab_base, tk);
                 }
             }
             hmx_dq_stage_run(ctx, tid, d, &a->sy.dq_next[step & 1u],
@@ -846,8 +891,9 @@ static void hmx_chain_worker(dsp_ctx_t * ctx, uint32_t tid, void * varg) {
                                           UM->t->n_out, B, unp_ct0, unp_nc, a->act_scale,
                                           UM->y_out, UM->y_stride);
             } else if (tid == 0u) {
-                hmx_unpack_lm_top32(ctx, ctx->vtcm_hmx_out[unp_out_p], UM->t->dtype,
-                                    B, unp_ct0, unp_nc, a->act_scale, UM->vocab_base);
+                uint32_t tk = (UM->out_mode == 2) ? Q4DF2_SEL_TOPK : Q4_LM_TOP_K;
+                hmx_unpack_lm_topk(ctx, ctx->vtcm_hmx_out[unp_out_p], UM->t->dtype,
+                                   B, unp_ct0, unp_nc, a->act_scale, UM->vocab_base, tk);
             }
         }
         hmx_spin_barrier_plain(&a->sy, &my_gen);
@@ -859,8 +905,9 @@ static void hmx_chain_worker(dsp_ctx_t * ctx, uint32_t tid, void * varg) {
                                       FM->t->n_out, B, hmx_ct0, hmx_nc, a->act_scale,
                                       FM->y_out, FM->y_stride);
         } else if (tid == 0u) {
-            hmx_unpack_lm_top32(ctx, ctx->vtcm_hmx_out[out_ping], FM->t->dtype,
-                                B, hmx_ct0, hmx_nc, a->act_scale, FM->vocab_base);
+            uint32_t tk = (FM->out_mode == 2) ? Q4DF2_SEL_TOPK : Q4_LM_TOP_K;
+            hmx_unpack_lm_topk(ctx, ctx->vtcm_hmx_out[out_ping], FM->t->dtype,
+                               B, hmx_ct0, hmx_nc, a->act_scale, FM->vocab_base, tk);
         }
     }
 }

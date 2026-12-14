@@ -400,7 +400,7 @@ static int retile_q4hex(const char * p_in, const char * p_out) {
         convert_tref(&rt, &S->hc_ffn_up,           &D->hc_ffn_up,           0);
         if (S->is_recr) {
             convert_tref(&rt, &S->attn_qkv_gate,  &D->attn_qkv_gate,  0);
-            convert_tref(&rt, &S->ssm_beta_alpha, &D->ssm_beta_alpha, 0);
+            convert_tref(&rt, &S->ssm_beta_alpha, &D->ssm_beta_alpha, 1); // Q4_64 -> Q4_64_T (compat), or F32 -> F16_T if --f16-sensitive!
             convert_tref(&rt, &S->ssm_conv1d,     &D->ssm_conv1d,     0);
             convert_tref(&rt, &S->ssm_dt_bias,    &D->ssm_dt_bias,    0);
             convert_tref(&rt, &S->ssm_a,          &D->ssm_a,          0);
@@ -437,8 +437,8 @@ static int retile_q4hex(const char * p_in, const char * p_out) {
         if ((il + 1) % 10 == 0) printf("  Layer %d/40 retiled (%.2fs, %u slabs)\n", il + 1, now_sec() - t0, rt.cur_slab);
     }
     convert_tref(&rt, &rt.in_hdr.output_hc_norm, &rt.out_hdr.output_hc_norm, 0);
-    convert_tref(&rt, &rt.in_hdr.output_hc_down, &rt.out_hdr.output_hc_down, 0);
-    convert_tref(&rt, &rt.in_hdr.output_hc_up,   &rt.out_hdr.output_hc_up,   0);
+    convert_tref(&rt, &rt.in_hdr.output_hc_down, &rt.out_hdr.output_hc_down, 1); // Q4_64 -> Q4_64_T (compat), or F32 -> F16_T!
+    convert_tref(&rt, &rt.in_hdr.output_hc_up,   &rt.out_hdr.output_hc_up,   1);
     convert_tref(&rt, &rt.in_hdr.output_lo,      &rt.out_hdr.output_lo,      0);
     convert_tref(&rt, &rt.in_hdr.output_hi,      &rt.out_hdr.output_hi,      0);
     rt_flush(&rt);

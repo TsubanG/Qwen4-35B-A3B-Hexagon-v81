@@ -367,12 +367,17 @@ static int run_quant_selftest(void) {
 int main(int argc, char ** argv) {
     if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) return run_quant_selftest();
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <shard1.gguf> <heretic_lora.gguf|none> <output.q4hex>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <shard1.gguf> <heretic_lora.gguf|none> <output.q4hex> [--f16-sensitive]\n", argv[0]);
         return 1;
     }
     const char * p_gguf = argv[1];
     const char * p_lora = argv[2];
     const char * p_out  = argv[3];
+    int f16_sensitive = 0;
+    for (int ai = 4; ai < argc; ++ai) {
+        if (strcmp(argv[ai], "--f16-sensitive") == 0) f16_sensitive = 1;
+    }
+    if (f16_sensitive) printf("Optional --f16-sensitive enabled: keeping ssm_beta_alpha & output_hc_down/up in F32 (for F16_T retiling)\n");
 
     pack_iq2_init();
     q4_gguf_file_t g1;
@@ -433,7 +438,9 @@ int main(int argc, char ** argv) {
 
         if (L->is_recr) {
             snprintf(nm, sizeof(nm), "blk.%d.attn_qkv_gate.weight", il);  pack_q4_64_slice(&sw, &g1, map1, nm, Q4_N_EMBD, 0, Q4_GDN_CONV_CH + Q4_GDN_VAL_D, &L->attn_qkv_gate);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_beta_alpha.weight", il); pack_q4_64_slice(&sw, &g1, map1, nm, Q4_N_EMBD, 0, Q4_GDN_V_HEADS * 2, &L->ssm_beta_alpha);
+            snprintf(nm, sizeof(nm), "blk.%d.ssm_beta_alpha.weight", il);
+            if (f16_sensitive) pack_f32(&sw, &g1, map1, nm, Q4_N_EMBD, Q4_GDN_V_HEADS * 2, &L->ssm_beta_alpha);
+            else               pack_q4_64_slice(&sw, &g1, map1, nm, Q4_N_EMBD, 0, Q4_GDN_V_HEADS * 2, &L->ssm_beta_alpha);
             snprintf(nm, sizeof(nm), "blk.%d.ssm_conv1d.weight", il);     pack_f32(&sw, &g1, map1, nm, 4, Q4_GDN_CONV_CH, &L->ssm_conv1d);
             snprintf(nm, sizeof(nm), "blk.%d.ssm_dt.bias", il);           pack_f32(&sw, &g1, map1, nm, Q4_GDN_V_HEADS, 1, &L->ssm_dt_bias);
             snprintf(nm, sizeof(nm), "blk.%d.ssm_a", il);                 pack_f32(&sw, &g1, map1, nm, Q4_GDN_V_HEADS, 1, &L->ssm_a);
@@ -469,8 +476,13 @@ int main(int argc, char ** argv) {
 
     // Output head (split output.weight into lo/hi halves of 124160 rows each = 135 MiB each)
     pack_f32(&sw, &g1, map1, "output_hc_norm.weight", Q4_HC_DIM, 1, &sw.hdr.output_hc_norm);
-    pack_q4_64_slice(&sw, &g1, map1, "output_hc_down.weight", Q4_HC_DIM, 0, Q4_HC_LR, &sw.hdr.output_hc_down);
-    pack_q4_64_slice(&sw, &g1, map1, "output_hc_up.weight",   Q4_HC_LR,  0, Q4_HC_DIM, &sw.hdr.output_hc_up);
+    if (f16_sensitive) {
+        pack_f32(&sw, &g1, map1, "output_hc_down.weight", Q4_HC_DIM, Q4_HC_LR, &sw.hdr.output_hc_down);
+        pack_f32(&sw, &g1, map1, "output_hc_up.weight",   Q4_HC_LR,  Q4_HC_DIM, &sw.hdr.output_hc_up);
+    } else {
+        pack_q4_64_slice(&sw, &g1, map1, "output_hc_down.weight", Q4_HC_DIM, 0, Q4_HC_LR, &sw.hdr.output_hc_down);
+        pack_q4_64_slice(&sw, &g1, map1, "output_hc_up.weight",   Q4_HC_LR,  0, Q4_HC_DIM, &sw.hdr.output_hc_up);
+    }
     pack_q4_64_slice(&sw, &g1, map1, "output.weight", Q4_N_EMBD, 0, Q4_N_VOCAB_HALF, &sw.hdr.output_lo);
     pack_q4_64_slice(&sw, &g1, map1, "output.weight", Q4_N_EMBD, Q4_N_VOCAB_HALF, Q4_N_VOCAB - Q4_N_VOCAB_HALF, &sw.hdr.output_hi);
 

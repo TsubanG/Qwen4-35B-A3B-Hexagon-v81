@@ -1227,8 +1227,10 @@ struct dsp_ctx_s {
     float *           vtcm_df2_dyn;    // [8][512]   =  16 KB
     float             l1_b_xs64[Q4_MAX_SPEC_BATCH][192] __attribute__((aligned(128)));
     float             l1_b_xs128[Q4_MAX_SPEC_BATCH][64] __attribute__((aligned(128)));
-    int32_t           b_lm_top_id[NUM_THREADS][Q4_MAX_BATCH][32];
-    float             b_lm_top_val[NUM_THREADS][Q4_MAX_BATCH][32];
+    int32_t           b_lm_top_id[NUM_THREADS][Q4_MAX_BATCH][16];
+    float             b_lm_top_val[NUM_THREADS][Q4_MAX_BATCH][16];
+    int32_t           hmx_lm_top_id[Q4_MAX_BATCH][Q4_LM_TOP_K]  __attribute__((aligned(128)));
+    float             hmx_lm_top_val[Q4_MAX_BATCH][Q4_LM_TOP_K] __attribute__((aligned(128)));
     q4df2_header_t    df2_hdr;
     int               has_df2;
     float             df2_rope_inv_freq[Q4DF2_HEAD_D / 2];
@@ -2167,8 +2169,6 @@ static void single_thread_matvec(dsp_ctx_t * ctx, uint32_t tid, const q4hex_tref
     dmwait_hw();
 }
 
-static float g_l0_chk[6] = {0};
-
 static void moe_experts_worker(dsp_ctx_t * ctx, uint32_t tid, void * varg) {
     const moe_par_arg_t * a = (const moe_par_arg_t *) varg;
     const q4hex_layer_t * L = a->L;
@@ -2896,15 +2896,15 @@ AEEResult qwen4_dsp_step_token(remote_handle64 handle) {
         mv_arg_t hi = { &ctx->hdr.output_hi, ctx->hdr.slab_dsp_vas[ctx->hdr.output_hi.slab_idx] + ctx->hdr.output_hi.slab_offset, ctx->vtcm_cur, NULL, 1, Q4_N_VOCAB_HALF };
         pool_run(ctx, mv_parallel_fn, &hi);
 
-        int32_t top_ids[64];
-        float   top_vals[64];
-        for (int k = 0; k < 64; ++k) { top_ids[k] = 0; top_vals[k] = -1e30f; }
+        int32_t top_ids[Q4_LM_TOP_K];
+        float   top_vals[Q4_LM_TOP_K];
+        for (int k = 0; k < Q4_LM_TOP_K; ++k) { top_ids[k] = 0; top_vals[k] = -1e30f; }
         for (int t = 0; t < NUM_THREADS; ++t) {
             for (int k = 0; k < 16; ++k) {
                 float v = ctx->lm_top_val[t][k];
                 int32_t id = ctx->lm_top_id[t][k];
-                if (v > top_vals[63]) {
-                    int p = 63;
+                if (v > top_vals[Q4_LM_TOP_K - 1]) {
+                    int p = Q4_LM_TOP_K - 1;
                     while (p > 0 && v > top_vals[p - 1]) {
                         top_vals[p] = top_vals[p - 1];
                         top_ids[p]  = top_ids[p - 1];
@@ -2932,21 +2932,7 @@ AEEResult qwen4_dsp_step_token(remote_handle64 handle) {
     ctx->io->us_qsa     = us_qsa;
     ctx->io->us_moe     = us_moe;
     ctx->io->us_lm_head = us_lm;
-    // Pack diagnostics into top_logits[48..63] (harmless for top-5/top-48 sampling)
-    diag[1] = (float)g_us_q1      / 1000.0f;
-    diag[2] = (float)g_us_iq2_gu  / 1000.0f;
-    diag[3] = (float)g_us_iq2_dn  / 1000.0f;
-    diag[4] = (float)g_us_q2k     / 1000.0f;
-    diag[5] = (float)g_us_moe_dma / 1000.0f;
-    diag[6] = g_l0_chk[0];
-    diag[7] = g_l0_chk[1];
-    diag[8] = g_l0_chk[2];
-    diag[9] = g_l0_chk[3];
-    diag[10] = (float)d_router / 1000.0f;
-    diag[11] = (float)d_exp    / 1000.0f;
-    diag[12] = (float)d_shexp  / 1000.0f;
-    diag[13] = (ctx->io->total_us > 0) ? (float)((double)ctx->io->pcycles / (double)ctx->io->total_us) : 0.0f;
-    memcpy(&ctx->io->top_logits[48], diag, sizeof(diag));
+    (void)diag; (void)d_router; (void)d_exp; (void)d_shexp;
     cache_clean(ctx->io, sizeof(q4hex_step_io_t));
     return AEE_SUCCESS;
 }
