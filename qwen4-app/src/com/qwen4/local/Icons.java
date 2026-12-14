@@ -17,7 +17,7 @@ public final class Icons {
     public enum Kind {
         MENU, NEW_CHAT, SLIDERS, ARROW_UP, STOP, SPARK,
         CHEVRON_DOWN, CHEVRON_RIGHT, COPY, CHECK, REFRESH, EDIT,
-        TRASH, DOWNLOAD, CLOSE, CPU, LOCK, BOLT, SUN_MOON
+        TRASH, DOWNLOAD, CLOSE, CPU, LOCK, BOLT, SUN_MOON, PLAY
     }
 
     public static Drawable of(Kind kind, int color, int sizePx) {
@@ -210,6 +210,15 @@ public final class Icons {
                     c.drawCircle(12f * u, 12f * u, 6.5f * u, stroke);
                     c.drawArc(new RectF(5.5f * u, 5.5f * u, 18.5f * u, 18.5f * u), -90f, 180f, true, fill);
                     break;
+                case PLAY: {
+                    Path pp = new Path();
+                    pp.moveTo(8f * u, 5.5f * u);
+                    pp.lineTo(19f * u, 12f * u);
+                    pp.lineTo(8f * u, 18.5f * u);
+                    pp.close();
+                    c.drawPath(pp, fill);
+                    break;
+                }
             }
             c.restore();
         }

@@ -241,60 +241,208 @@ static inline int bpe_encode_chunk(const q4_bpe_t * b, const uint8_t * data, siz
     return count;
 }
 
-// Encode string recognizing special tokens (<|im_start|>, <|im_end|>, <think>, </think>) + word/whitespace splitting
-static inline int q4_bpe_encode(const q4_bpe_t * b, const char * text, int32_t * out, int max_out) {
+static inline size_t bpe_utf8_decode(const char * s, size_t len, uint32_t * out_cp) {
+    if (len == 0) { *out_cp = 0; return 0; }
+    uint8_t c0 = (uint8_t) s[0];
+    if (c0 < 0x80u) { *out_cp = c0; return 1; }
+    if ((c0 & 0xE0u) == 0xC0u && len >= 2 && ((uint8_t)s[1] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c0 & 0x1Fu) << 6) | ((uint32_t)s[1] & 0x3Fu);
+        return 2;
+    }
+    if ((c0 & 0xF0u) == 0xE0u && len >= 3 && ((uint8_t)s[1] & 0xC0u) == 0x80u && ((uint8_t)s[2] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c0 & 0x0Fu) << 12) | (((uint32_t)s[1] & 0x3Fu) << 6) | ((uint32_t)s[2] & 0x3Fu);
+        return 3;
+    }
+    if ((c0 & 0xF8u) == 0xF0u && len >= 4 && ((uint8_t)s[1] & 0xC0u) == 0x80u && ((uint8_t)s[2] & 0xC0u) == 0x80u && ((uint8_t)s[3] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c0 & 0x07u) << 18) | (((uint32_t)s[1] & 0x3Fu) << 12) | (((uint32_t)s[2] & 0x3Fu) << 6) | ((uint32_t)s[3] & 0x3Fu);
+        return 4;
+    }
+    *out_cp = c0;
+    return 1;
+}
+
+static inline int bpe_is_space(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+           cp == 0x00A0u || cp == 0x3000u || (cp >= 0x2000u && cp <= 0x200Au);
+}
+
+static inline int bpe_is_newline(uint32_t cp) {
+    return cp == '\r' || cp == '\n';
+}
+
+static inline int bpe_is_digit(uint32_t cp) {
+    return cp >= '0' && cp <= '9';
+}
+
+static inline int bpe_is_letter(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return 1;
+    if ((cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u) ||
+        (cp >= 0x0370u && cp <= 0x052Fu) || (cp >= 0x0590u && cp <= 0x0E7Fu) ||
+        (cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0x1E00u && cp <= 0x1FFFu)) return 1;
+    if (cp == 0x3005u || cp == 0x3006u ||
+        (cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x309Du && cp <= 0x309Fu) ||
+        (cp >= 0x30A1u && cp <= 0x30FAu) || (cp >= 0x30FCu && cp <= 0x30FFu) ||
+        (cp >= 0x31F0u && cp <= 0x31FFu)) return 1;
+    if ((cp >= 0x3130u && cp <= 0x318Fu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+        (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+        (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0xFF21u && cp <= 0xFF3Au) ||
+        (cp >= 0xFF41u && cp <= 0xFF5Au) || (cp >= 0xFF66u && cp <= 0xFF9Fu) ||
+        (cp >= 0x20000u && cp <= 0x2FFFFu)) return 1;
+    return 0;
+}
+
+static inline size_t bpe_special_len_at(const char * text, size_t pos, size_t len) {
     static const char * specials[] = {
         "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", NULL
     };
+    for (int s = 0; specials[s]; ++s) {
+        size_t sl = strlen(specials[s]);
+        if (pos + sl <= len && memcmp(text + pos, specials[s], sl) == 0) return sl;
+    }
+    return 0;
+}
+
+// Encode string using exact Qwen4 ChatML specials + Unicode regex state machine:
+// '(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static inline int q4_bpe_encode(const q4_bpe_t * b, const char * text, int32_t * out, int max_out) {
     int total = 0;
     size_t len = strlen(text);
     size_t pos = 0;
 
     while (pos < len && total < max_out) {
-        // Check special token at pos
-        int matched_sp = 0;
-        for (int s = 0; specials[s]; ++s) {
-            size_t sl = strlen(specials[s]);
-            if (pos + sl <= len && memcmp(text + pos, specials[s], sl) == 0) {
-                int32_t id = bpe_find_tok(b, specials[s], sl);
-                if (id >= 0) {
-                    out[total++] = id;
-                    pos += sl;
-                    matched_sp = 1;
-                    break;
+        size_t sp_len = bpe_special_len_at(text, pos, len);
+        if (sp_len > 0) {
+            int32_t id = bpe_find_tok(b, text + pos, sp_len);
+            if (id >= 0) {
+                out[total++] = id;
+                pos += sp_len;
+                continue;
+            }
+        }
+
+        size_t start = pos;
+        uint32_t cp0 = 0;
+        size_t c0_len = bpe_utf8_decode(text + pos, len - pos, &cp0);
+
+        // Branch 1: English contractions 's 't 'd 'm 're 've 'll (case-insensitive)
+        if (cp0 == '\'' && pos + 1 < len) {
+            char c1 = text[pos + 1];
+            char c1_lo = (c1 >= 'A' && c1 <= 'Z') ? (char)(c1 + 32) : c1;
+            if (c1_lo == 's' || c1_lo == 't' || c1_lo == 'd' || c1_lo == 'm') {
+                pos += 2;
+                total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+                continue;
+            }
+            if (pos + 2 < len) {
+                char c2 = text[pos + 2];
+                char c2_lo = (c2 >= 'A' && c2 <= 'Z') ? (char)(c2 + 32) : c2;
+                if ((c1_lo == 'r' && c2_lo == 'e') || (c1_lo == 'v' && c2_lo == 'e') || (c1_lo == 'l' && c2_lo == 'l')) {
+                    pos += 3;
+                    total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+                    continue;
                 }
             }
         }
-        if (matched_sp) continue;
 
-        // Split into GPT-2/Qwen4 pre-token chunks (up to next special token or word boundary)
-        size_t start = pos;
-        // Include optional leading space with the following word
-        if (text[pos] == ' ' && pos + 1 < len && text[pos + 1] != ' ' && text[pos + 1] != '\n' && text[pos + 1] != '<') {
-            pos++;
-        }
-        if (text[pos] == '\n') {
-            pos++;
-        } else if ((uint8_t)text[pos] >= 0x80) {
-            // UTF-8 multibyte (CJK): take 1-2 characters per chunk so merges work naturally
-            int nchars = 0;
-            while (pos < len && (uint8_t)text[pos] >= 0x80 && nchars < 8) {
-                uint8_t c = (uint8_t)text[pos];
-                size_t clen = ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
-                if (pos + clen > len) break;
-                pos += clen;
-                nchars++;
+        // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+        int match_letter_run = 0;
+        if (bpe_is_letter(cp0)) {
+            pos += c0_len;
+            match_letter_run = 1;
+        } else if (!bpe_is_newline(cp0) && !bpe_is_digit(cp0) && pos + c0_len < len &&
+                   bpe_special_len_at(text, pos + c0_len, len) == 0) {
+            uint32_t cp1 = 0;
+            size_t c1_len = bpe_utf8_decode(text + pos + c0_len, len - (pos + c0_len), &cp1);
+            if (bpe_is_letter(cp1)) {
+                pos += c0_len + c1_len;
+                match_letter_run = 1;
             }
-        } else if ((text[pos] >= 'a' && text[pos] <= 'z') || (text[pos] >= 'A' && text[pos] <= 'Z')) {
-            while (pos < len && ((text[pos] >= 'a' && text[pos] <= 'z') || (text[pos] >= 'A' && text[pos] <= 'Z') || text[pos] == '\'')) {
-                pos++;
-            }
-        } else if (text[pos] >= '0' && text[pos] <= '9') {
-            // Qwen4 splits digits individually (1 digit per token!)
-            pos++;
-        } else {
-            pos++;
         }
+        if (match_letter_run) {
+            while (pos < len && (pos - start) < 512u && bpe_special_len_at(text, pos, len) == 0) {
+                uint32_t cp = 0;
+                size_t cl = bpe_utf8_decode(text + pos, len - pos, &cp);
+                if (!bpe_is_letter(cp) || (pos - start + cl) > 512u) break;
+                pos += cl;
+            }
+            total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+            continue;
+        }
+
+        // Branch 3: \p{N} (ASCII digits split 1 per token!)
+        if (bpe_is_digit(cp0)) {
+            pos += c0_len;
+            total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+            continue;
+        }
+
+        // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+        int match_punct = 0;
+        if (cp0 == ' ' && pos + 1 < len && bpe_special_len_at(text, pos + 1, len) == 0) {
+            uint32_t cp1 = 0;
+            bpe_utf8_decode(text + pos + 1, len - (pos + 1), &cp1);
+            if (!bpe_is_space(cp1) && !bpe_is_letter(cp1) && !bpe_is_digit(cp1)) {
+                pos += 1;
+                match_punct = 1;
+            }
+        } else if (!bpe_is_space(cp0) && !bpe_is_letter(cp0) && !bpe_is_digit(cp0)) {
+            match_punct = 1;
+        }
+        if (match_punct) {
+            size_t pcount = 0;
+            while (pos < len && (pos - start) < 256u && bpe_special_len_at(text, pos, len) == 0) {
+                uint32_t cp = 0;
+                size_t cl = bpe_utf8_decode(text + pos, len - pos, &cp);
+                if (bpe_is_space(cp) || bpe_is_letter(cp) || bpe_is_digit(cp) || (pos - start + cl) > 256u) break;
+                pos += cl;
+                pcount++;
+            }
+            if (pcount > 0) {
+                while (pos < len && (pos - start) < 256u && bpe_special_len_at(text, pos, len) == 0 &&
+                       (text[pos] == '\r' || text[pos] == '\n')) {
+                    pos++;
+                }
+                total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+                continue;
+            }
+            pos = start;
+        }
+
+        // Branch 5 & Branch 6: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (bpe_is_space(cp0)) {
+            size_t scan = pos;
+            while (scan < len && bpe_special_len_at(text, scan, len) == 0) {
+                uint32_t cp = 0;
+                size_t cl = bpe_utf8_decode(text + scan, len - scan, &cp);
+                if (!bpe_is_space(cp) || bpe_is_newline(cp)) break;
+                scan += cl;
+            }
+            if (scan < len && bpe_special_len_at(text, scan, len) == 0 && bpe_is_newline((uint8_t)text[scan])) {
+                pos = scan;
+                while (pos < len && (pos - start) < 256u && bpe_special_len_at(text, pos, len) == 0 &&
+                       bpe_is_newline((uint8_t)text[pos])) {
+                    pos++;
+                }
+            } else if (scan < len && bpe_special_len_at(text, scan, len) == 0) {
+                // \s+(?!\S): if multiple spaces precede a non-space char, keep the last space for the next token
+                size_t last_sp = start;
+                size_t cur = start;
+                while (cur < scan) {
+                    uint32_t cp = 0;
+                    size_t cl = bpe_utf8_decode(text + cur, scan - cur, &cp);
+                    last_sp = cur;
+                    cur += cl;
+                }
+                pos = (last_sp > start) ? last_sp : scan;
+            } else {
+                pos = scan;
+            }
+            total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
+            continue;
+        }
+
+        // Fallback single byte/codepoint
+        pos += c0_len;
         total += bpe_encode_chunk(b, (const uint8_t *)(text + start), pos - start, out + total, max_out - total);
     }
     return total;

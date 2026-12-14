@@ -41,8 +41,16 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.JsResult;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -51,6 +59,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileReader;
 import java.nio.charset.StandardCharsets;
@@ -58,14 +67,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 100% Native Android Qwen4Chat UI (ZERO WebView, ZERO HTTP server, ZERO INTERNET permission!).
  * Direct JNI + Android Binder IPC to isolated :engine process -> lowest possible RAM & latency.
  */
 public class MainActivity extends Activity {
-    private static final String PREFS_NAME  = "qwen4_app_prefs";
-    private static final String PREF_PRESET = "selected_preset";
+    private static final String PREFS_NAME      = "qwen4_app_prefs";
+    private static final String PREF_PRESET     = "selected_preset";
+    private static final String PREF_MODEL_PATH = "selected_model_path";
 
     private static final String[] PRESET_TITLES = {"HMX + DFlash-2", "纯 HMX B=1"};
     private static final String[] PRESET_SUBS   = {
@@ -134,6 +146,11 @@ public class MainActivity extends Activity {
     private FrameLayout modalHost;
     private boolean modalOpen = false;
 
+    // On-demand offline HTML/SVG Artifact sandbox overlay (created on tap, destroyed on close!)
+    private FrameLayout artifactOverlay;
+    private WebView artifactWebView;
+    private boolean artifactOpen = false;
+
     // Zero-twitch streaming auto-scroll state
     private boolean autoScrollPinned = true;
     private boolean userTouchingChat = false;
@@ -171,6 +188,9 @@ public class MainActivity extends Activity {
     private volatile boolean engineStarting = false;
     private int selectedPresetIdx = 0;
     private String runningPresetKey = null;
+    private String selectedModelPath = EngineService.MODEL_HEX;
+    private String runningModelPath = null;
+    private String pendingSwitchModelPath = null;
     private double lastAvailGb = 0.0;
 
     private volatile AtomicBoolean activeGenCancelled = null;
@@ -274,6 +294,7 @@ public class MainActivity extends Activity {
     }
 
     private void rebuildForTheme() {
+        if (artifactOpen) closeArtifactPreview();
         String draft = inputEdit != null ? inputEdit.getText().toString() : "";
         pal = ThemePalette.resolve(this, store.settings.themeMode);
         styleSystemBars();
@@ -285,11 +306,80 @@ public class MainActivity extends Activity {
         refreshUiState();
     }
 
+    private static final class ModelEntry {
+        String path;
+        String fileName;
+        String title;
+        String shortPill;
+        String desc;
+        String sizeLabel;
+        int sortRank;
+    }
+
+    private List<ModelEntry> scanLocalModels() {
+        List<ModelEntry> out = new ArrayList<>();
+        File dir = new File(EngineService.MODELS_DIR);
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                if (!name.toLowerCase(Locale.US).endsWith(".q4hex") || name.startsWith("_tmp_") || name.startsWith(".")) continue;
+                ModelEntry m = new ModelEntry();
+                m.path = f.getAbsolutePath();
+                m.fileName = name;
+                m.sizeLabel = String.format(Locale.US, "%.2f GiB", f.length() / (1024.0 * 1024.0 * 1024.0));
+                String low = name.toLowerCase(Locale.US);
+                if (low.contains("official")) {
+                    m.sortRank = 0;
+                    m.title = "官方原版 · Qwen4-35B-A3B";
+                    m.shortPill = "原版";
+                    m.desc = "原始官方基准权重 · 无消融 LoRA";
+                } else if (low.contains("heretic")) {
+                    m.sortRank = 1;
+                    m.title = "Heretic-v3 · 解除限制";
+                    m.shortPill = "Heretic";
+                    m.desc = "Compact 基底 + Heretic-v3 LoRA";
+                } else if (low.contains("huihui")) {
+                    m.sortRank = 2;
+                    m.title = "Huihui-AI · 解除限制";
+                    m.shortPill = "Huihui";
+                    m.desc = "UD-IQ2_XXS 高保真 MoE 转换";
+                } else {
+                    m.sortRank = 3;
+                    m.title = name.substring(0, name.length() - 6);
+                    m.shortPill = EngineService.shortModelLabel(m.path);
+                    m.desc = name;
+                }
+                out.add(m);
+            }
+        }
+        java.util.Collections.sort(out, (a, b) -> {
+            if (a.sortRank != b.sortRank) return Integer.compare(a.sortRank, b.sortRank);
+            return a.fileName.compareToIgnoreCase(b.fileName);
+        });
+        return out;
+    }
+
+    private String currentDisplayModelPath() {
+        if ((engineHealthy || engineStarting) && runningModelPath != null && !runningModelPath.isEmpty()) {
+            return runningModelPath;
+        }
+        return selectedModelPath != null ? selectedModelPath : EngineService.MODEL_HEX;
+    }
+
     private void loadSavedPreset() {
         SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         String key = sp.getString(PREF_PRESET, PRESET_KEYS[0]);
         for (int i = 0; i < PRESET_KEYS.length; i++) {
             if (PRESET_KEYS[i].equals(key)) { selectedPresetIdx = i; break; }
+        }
+        String mp = sp.getString(PREF_MODEL_PATH, EngineService.MODEL_HEX);
+        if (mp != null && new File(mp).exists()) {
+            selectedModelPath = mp;
+        } else {
+            List<ModelEntry> avail = scanLocalModels();
+            selectedModelPath = avail.isEmpty() ? EngineService.MODEL_HEX : avail.get(0).path;
         }
     }
 
@@ -297,6 +387,13 @@ public class MainActivity extends Activity {
         selectedPresetIdx = idx;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit().putString(PREF_PRESET, PRESET_KEYS[idx]).apply();
+    }
+
+    private void saveSelectedModel(String path) {
+        if (path == null || path.trim().isEmpty()) return;
+        selectedModelPath = path;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit().putString(PREF_MODEL_PATH, path).apply();
     }
 
     private void styleSystemBars() {
@@ -320,10 +417,18 @@ public class MainActivity extends Activity {
         if (intent == null) return;
         String action = intent.getStringExtra("cmd");
         String preset = intent.getStringExtra(EngineService.EXTRA_PRESET);
+        String modelPath = intent.getStringExtra(EngineService.EXTRA_MODEL_PATH);
         int nDraft = intent.getIntExtra(EngineService.EXTRA_NDRAFT, Integer.MIN_VALUE);
 
         if ("stop".equals(action)) {
             stopEngine();
+            return;
+        }
+        if ("preview_artifact".equals(action)) {
+            String html = intent.getStringExtra("html");
+            if (html != null && !html.isEmpty()) {
+                openArtifactPreview("html", html);
+            }
             return;
         }
         if ("start".equals(action)) {
@@ -333,11 +438,19 @@ public class MainActivity extends Activity {
                     if (PRESET_KEYS[i].equals(preset)) { savePreset(i); break; }
                 }
             }
-            startEngineWith(key, nDraft);
+            String targetModel = (modelPath != null && !modelPath.trim().isEmpty()) ? modelPath.trim() : selectedModelPath;
+            saveSelectedModel(targetModel);
+            if (engineHealthy || engineStarting) {
+                if (!targetModel.equals(runningModelPath) || !key.equals(runningPresetKey)) {
+                    switchToModelAndPreset(targetModel, selectedPresetIdx);
+                }
+            } else {
+                startEngineWith(key, nDraft, targetModel);
+            }
             return;
         }
         boolean autostart = intent.getBooleanExtra("autostart", false);
-        if (autostart && hasStoragePerm() && new File(EngineService.MODEL_HEX).exists() && !engineHealthy && !engineStarting) {
+        if (autostart && hasStoragePerm() && new File(selectedModelPath).exists() && !engineHealthy && !engineStarting) {
             startEngineFromUi();
         }
     }
@@ -536,6 +649,17 @@ public class MainActivity extends Activity {
         rootOverlay.addView(modalHost, new FrameLayout.LayoutParams(
                 modalW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         modalOpen = false;
+
+        // 7. FULLSCREEN OFFLINE HTML/SVG ARTIFACT SANDBOX OVERLAY
+        artifactOverlay = new FrameLayout(this);
+        artifactOverlay.setBackgroundColor(pal.bg);
+        artifactOverlay.setClickable(true);
+        artifactOverlay.setElevation(dp(26));
+        artifactOverlay.setVisibility(View.GONE);
+        rootOverlay.addView(artifactOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        artifactOpen = false;
+        destroyArtifactWebView();
 
         setContentView(rootOverlay);
         refreshUiState();
@@ -1137,7 +1261,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
 
         TextView foot = new TextView(this);
-        foot.setText("原生直连 · 无 WebView · 无网络权限 · 5 档思考预算");
+        foot.setText("原生直连 · 离线 Artifact 预览 · 无网络权限 · 5 档思考预算");
         foot.setTextColor(pal.textMuted);
         foot.setTextSize(12f);
         foot.setGravity(Gravity.CENTER);
@@ -1304,26 +1428,27 @@ public class MainActivity extends Activity {
 
     private void refreshUiState() {
         if (topStatusDot == null) return;
+        String tag = EngineService.shortModelLabel(currentDisplayModelPath());
         if (engineHealthy) {
             topStatusDot.setBackground(circle(pal.statusReady, 0, 0));
-            topModelLabel.setText("Qwen4");
+            topModelLabel.setText("Qwen4 · " + tag);
             welcomeScroll.setVisibility(View.GONE);
             chatScroll.setVisibility(View.VISIBLE);
             composerWrap.setVisibility(View.VISIBLE);
         } else if (engineStarting) {
             topStatusDot.setBackground(circle(pal.statusLoading, 0, 0));
-            topModelLabel.setText("加载中…");
+            topModelLabel.setText("加载 " + tag + "…");
             boolean showWelcome = store.active().messages.isEmpty();
             welcomeScroll.setVisibility(showWelcome ? View.VISIBLE : View.GONE);
             chatScroll.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
             composerWrap.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
-            welcomeCtaBtn.setText("正在加载到 NPU…（点击取消）");
+            welcomeCtaBtn.setText("正在加载 " + tag + "…（点击取消）");
             welcomeCtaBtn.setBackground(pill(pal.surfacePill, pal.divider, dp(1), 99));
             welcomeCtaBtn.setTextColor(pal.textPrimary);
             welcomeSubHint.setVisibility(View.VISIBLE);
         } else {
             topStatusDot.setBackground(circle(pal.statusIdle, 0, 0));
-            topModelLabel.setText("Qwen4");
+            topModelLabel.setText("Qwen4 · " + tag);
             boolean showWelcome = store.active().messages.isEmpty();
             welcomeScroll.setVisibility(showWelcome ? View.VISIBLE : View.GONE);
             chatScroll.setVisibility(showWelcome ? View.GONE : View.VISIBLE);
@@ -1452,7 +1577,7 @@ public class MainActivity extends Activity {
                     startNewChat();
                 }
             };
-            NativeMarkdownView md = new NativeMarkdownView(this, pal, this::copyText, alerts);
+            NativeMarkdownView md = new NativeMarkdownView(this, pal, this::copyText, alerts, this::openArtifactPreview);
             boolean isLive = m.id.equals(streamingMsgId);
             md.bind(m, isLive);
             if (isLive) {
@@ -2198,7 +2323,37 @@ public class MainActivity extends Activity {
         openEngineSheet(false);
     }
 
+    private boolean isEngineProcessRunning() {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return false;
+            String target = getPackageName() + ":engine";
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs != null) {
+                for (ActivityManager.RunningAppProcessInfo p : procs) {
+                    if (target.equals(p.processName)) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void switchToModelAndPreset(String newModelPath, int newPresetIdx) {
+        saveSelectedModel(newModelPath);
+        savePreset(newPresetIdx);
+        if (!new File(newModelPath).exists()) {
+            Toast.makeText(this, "未找到模型文件: " + newModelPath, Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "正在卸载旧模型并切换至 " + EngineService.shortModelLabel(newModelPath) + "…", Toast.LENGTH_SHORT).show();
+        abortGeneration();
+        dispatchEngineStartOrSwitch(EngineService.ACTION_SWITCH, PRESET_KEYS[newPresetIdx], Integer.MIN_VALUE, newModelPath);
+    }
+
     private void openEngineSheet(boolean replaceInPlace) {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setPadding(dp(18), dp(6), dp(18), dp(22));
@@ -2208,7 +2363,7 @@ public class MainActivity extends Activity {
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView ttl = new TextView(this);
-        ttl.setText("Qwen4 本地引擎");
+        ttl.setText("Qwen4 本地引擎与模型");
         ttl.setTextColor(pal.textPrimary);
         ttl.setTextSize(16.5f);
         ttl.setTypeface(null, Typeface.BOLD);
@@ -2239,10 +2394,108 @@ public class MainActivity extends Activity {
             }
             closeBottomSheet(null);
         });
-        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
-        tbLp.topMargin = dp(14);
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        tbLp.topMargin = dp(12);
         tbLp.bottomMargin = dp(14);
         sheet.addView(engineModalToggleBtn, tbLp);
+
+        // Local Model Switcher (/sdcard/Models/Qwen4/*.q4hex)
+        TextView mLbl = new TextView(this);
+        mLbl.setText("模型权重（点击即时切换 · 共享 20.5B Engram）");
+        mLbl.setTextColor(pal.textMuted);
+        mLbl.setTextSize(12f);
+        mLbl.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams mlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlLp.bottomMargin = dp(8);
+        sheet.addView(mLbl, mlLp);
+
+        List<ModelEntry> models = scanLocalModels();
+        if (models.isEmpty()) {
+            TextView noM = new TextView(this);
+            noM.setText(hasStoragePerm() ? "未在 /sdcard/Models/Qwen4/ 找到 .q4hex 模型" : "请先授予文件访问权限以扫描模型");
+            noM.setTextColor(pal.textSecondary);
+            noM.setTextSize(12.5f);
+            noM.setPadding(dp(12), dp(10), dp(12), dp(10));
+            noM.setBackground(pill(pal.surfacePill, pal.divider, dp(1), 12));
+            LinearLayout.LayoutParams nmLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nmLp.bottomMargin = dp(10);
+            sheet.addView(noM, nmLp);
+        } else {
+            for (final ModelEntry me : models) {
+                boolean isSel = me.path.equals(selectedModelPath);
+                boolean isRun = (engineHealthy || engineStarting) && me.path.equals(runningModelPath);
+                LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.HORIZONTAL);
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(dp(13), dp(10), dp(13), dp(10));
+                card.setBackground(pill(pal.surfacePill, isSel ? pal.textPrimary : pal.divider, dp(isSel ? 2 : 1), 14));
+
+                LinearLayout txts = new LinearLayout(this);
+                txts.setOrientation(LinearLayout.VERTICAL);
+
+                LinearLayout row1 = new LinearLayout(this);
+                row1.setOrientation(LinearLayout.HORIZONTAL);
+                row1.setGravity(Gravity.CENTER_VERTICAL);
+                TextView t1 = new TextView(this);
+                t1.setText(me.title);
+                t1.setTextColor(pal.textPrimary);
+                t1.setTextSize(13.5f);
+                t1.setTypeface(null, Typeface.BOLD);
+                row1.addView(t1);
+
+                TextView sz = new TextView(this);
+                sz.setText("  " + me.sizeLabel);
+                sz.setTextColor(pal.textMuted);
+                sz.setTextSize(11.5f);
+                sz.setTypeface(Typeface.MONOSPACE);
+                row1.addView(sz);
+
+                if (isRun) {
+                    TextView badge = new TextView(this);
+                    badge.setText(engineHealthy ? "运行中" : "加载中");
+                    badge.setTextColor(Color.WHITE);
+                    badge.setTextSize(10f);
+                    badge.setTypeface(null, Typeface.BOLD);
+                    badge.setPadding(dp(6), dp(2), dp(6), dp(2));
+                    badge.setBackground(pill(engineHealthy ? pal.statusReady : pal.statusLoading, 0, 0, 99));
+                    LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    bLp.leftMargin = dp(6);
+                    row1.addView(badge, bLp);
+                }
+                txts.addView(row1);
+
+                TextView t2 = new TextView(this);
+                t2.setText(me.desc);
+                t2.setTextColor(pal.textSecondary);
+                t2.setTextSize(11.5f);
+                txts.addView(t2);
+                card.addView(txts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                if (isSel) {
+                    ImageView ck = new ImageView(this);
+                    ck.setImageDrawable(Icons.of(Icons.Kind.CHECK, pal.textPrimary, dp(18)));
+                    card.addView(ck, new LinearLayout.LayoutParams(dp(18), dp(18)));
+                }
+                card.setOnClickListener(v -> {
+                    boolean needSwitch = (engineHealthy || engineStarting) && !me.path.equals(runningModelPath);
+                    if (needSwitch) {
+                        switchToModelAndPreset(me.path, selectedPresetIdx);
+                        closeBottomSheet(null);
+                    } else {
+                        saveSelectedModel(me.path);
+                        refreshUiState();
+                        openEngineSheet(true);
+                    }
+                });
+                LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mcLp.bottomMargin = dp(7);
+                sheet.addView(card, mcLp);
+            }
+        }
 
         // Preset cards
         TextView pLbl = new TextView(this);
@@ -2252,6 +2505,7 @@ public class MainActivity extends Activity {
         pLbl.setTypeface(null, Typeface.BOLD);
         LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plLp.topMargin = dp(5);
         plLp.bottomMargin = dp(8);
         sheet.addView(pLbl, plLp);
 
@@ -2261,7 +2515,7 @@ public class MainActivity extends Activity {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(14), dp(11), dp(14), dp(11));
+            card.setPadding(dp(14), dp(10), dp(14), dp(10));
             card.setBackground(pill(pal.surfacePill, sel ? pal.textPrimary : pal.divider, dp(1), 14));
 
             LinearLayout txts = new LinearLayout(this);
@@ -2333,9 +2587,10 @@ public class MainActivity extends Activity {
         String tail = readEngineLogTail(60);
         engineModalLogView.setText(tail.isEmpty() ? "(尚未启动引擎)" : tail);
         lSv.addView(engineModalLogView);
-        sheet.addView(lSv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(170)));
+        sheet.addView(lSv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(140)));
 
-        openBottomSheet(sheet, replaceInPlace);
+        sv.addView(sheet);
+        openBottomSheet(sv, replaceInPlace);
     }
 
     // 3. 5-Level Thinking Budget Bottom Sheet
@@ -2552,7 +2807,7 @@ public class MainActivity extends Activity {
                 String::valueOf,
                 p -> { store.settings.topK = p; store.settings.customSampling = true; store.save(); });
 
-        addSlider(sheet, "Presence Penalty（思考 0.00 / 关闭 1.50）", 0, 25, Math.round(store.settings.presencePenalty * 10f),
+        addSlider(sheet, "Presence Penalty（思考 0.60 / 关闭 1.50）", 0, 25, Math.round(store.settings.presencePenalty * 10f),
                 p -> String.format(Locale.US, "%.2f", p / 10f),
                 p -> { store.settings.presencePenalty = p / 10f; store.settings.customSampling = true; store.save(); });
 
@@ -2735,6 +2990,267 @@ public class MainActivity extends Activity {
     }
 
     // =========================================================================
+    // OFFLINE HTML / SVG ARTIFACT SANDBOX PREVIEW
+    // =========================================================================
+    private static String extractHtmlTitle(String lang, String code) {
+        if (code != null) {
+            Matcher m = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(code);
+            if (m.find()) {
+                String t = m.group(1).replaceAll("\\s+", " ").trim();
+                if (!t.isEmpty()) {
+                    return t.length() > 28 ? t.substring(0, 27) + "…" : t;
+                }
+            }
+        }
+        String l = (lang != null) ? lang.trim().toLowerCase(Locale.US) : "";
+        String c = (code != null) ? code.trim().toLowerCase(Locale.US) : "";
+        if (l.contains("svg") || c.startsWith("<svg")) return "SVG 预览";
+        return "HTML 预览";
+    }
+
+    private String prepareArtifactHtml(String lang, String code) {
+        String raw = (code != null) ? code.trim() : "";
+        String low = raw.toLowerCase(Locale.US);
+        String l = (lang != null) ? lang.trim().toLowerCase(Locale.US) : "";
+        String bgHex = pal.dark ? "#111214" : "#FFFFFF";
+        String fgHex = pal.dark ? "#F4F4F5" : "#111214";
+
+        if ((l.contains("svg") || low.startsWith("<svg")) && !low.contains("<html") && !low.contains("<body")) {
+            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+                    + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                    + "<style>html,body{margin:0;padding:16px;min-height:100vh;box-sizing:border-box;"
+                    + "background:" + bgHex + ";color:" + fgHex + ";display:flex;align-items:center;"
+                    + "justify-content:center;font-family:system-ui,-apple-system,sans-serif;}"
+                    + "svg{max-width:100%;height:auto;}</style></head><body>" + raw + "</body></html>";
+        }
+        if (low.contains("<!doctype") || low.contains("<html")) {
+            if (!low.contains("name=\"viewport\"") && !low.contains("name='viewport'")) {
+                Matcher hm = Pattern.compile("(<head\\b[^>]*>)", Pattern.CASE_INSENSITIVE).matcher(raw);
+                if (hm.find()) {
+                    return raw.substring(0, hm.end())
+                            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                            + raw.substring(hm.end());
+                }
+            }
+            return raw;
+        }
+        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<style>*{box-sizing:border-box;}html,body{margin:0;padding:16px;"
+                + "background:" + bgHex + ";color:" + fgHex
+                + ";font-family:system-ui,-apple-system,sans-serif;line-height:1.5;}</style></head><body>"
+                + raw + "</body></html>";
+    }
+
+    private void destroyArtifactWebView() {
+        if (artifactWebView != null) {
+            try {
+                artifactWebView.stopLoading();
+                artifactWebView.loadUrl("about:blank");
+                artifactWebView.clearHistory();
+                artifactWebView.removeAllViews();
+                artifactWebView.destroy();
+            } catch (Throwable ignored) {}
+            artifactWebView = null;
+        }
+    }
+
+    private void openArtifactPreview(String lang, String code) {
+        if (artifactOverlay == null) return;
+        destroyArtifactWebView();
+        artifactOverlay.removeAllViews();
+
+        final String rawCode = (code != null) ? code : "";
+        final String preparedHtml = prepareArtifactHtml(lang, rawCode);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(pal.bg);
+
+        // Top toolbar (52dp)
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setPadding(dp(12), dp(6), dp(12), dp(6));
+
+        FrameLayout closeBtn = makeCircleIconBtn(Icons.Kind.CLOSE, 36, 17);
+        closeBtn.setOnClickListener(v -> closeArtifactPreview());
+        toolbar.addView(closeBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView titleTv = new TextView(this);
+        titleTv.setText(extractHtmlTitle(lang, rawCode));
+        titleTv.setTextColor(pal.textPrimary);
+        titleTv.setTextSize(15f);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(titleTv);
+
+        TextView subTv = new TextView(this);
+        subTv.setText("离线沙箱 · 无网络访问");
+        subTv.setTextColor(pal.textMuted);
+        subTv.setTextSize(11f);
+        subTv.setSingleLine(true);
+        titleCol.addView(subTv);
+
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tLp.leftMargin = dp(8);
+        tLp.rightMargin = dp(6);
+        toolbar.addView(titleCol, tLp);
+
+        final TextView modeBtn = makeOutlinePillBtn("源码");
+        modeBtn.setTextSize(12.5f);
+        modeBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mLp.rightMargin = dp(6);
+        toolbar.addView(modeBtn, mLp);
+
+        FrameLayout reloadBtn = makeCircleIconBtn(Icons.Kind.REFRESH, 34, 16);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        rLp.rightMargin = dp(6);
+        toolbar.addView(reloadBtn, rLp);
+
+        FrameLayout copyBtn = makeCircleIconBtn(Icons.Kind.COPY, 34, 16);
+        copyBtn.setOnClickListener(v -> copyText(rawCode));
+        toolbar.addView(copyBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
+
+        container.addView(toolbar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+        View div = new View(this);
+        div.setBackgroundColor(pal.divider);
+        container.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // Content stack: strict offline WebView <-> selectable source code viewer
+        FrameLayout content = new FrameLayout(this);
+
+        final ScrollView sourceScroll = new ScrollView(this);
+        sourceScroll.setBackgroundColor(pal.surfaceCode);
+        sourceScroll.setVisibility(View.GONE);
+        HorizontalScrollView srcHsv = new HorizontalScrollView(this);
+        TextView srcTv = new TextView(this);
+        srcTv.setText(rawCode);
+        srcTv.setTextColor(pal.textPrimary);
+        srcTv.setTextSize(12.5f);
+        srcTv.setTypeface(Typeface.MONOSPACE);
+        srcTv.setLineSpacing(dp(3), 1f);
+        srcTv.setPadding(dp(14), dp(12), dp(14), dp(18));
+        srcTv.setTextIsSelectable(true);
+        srcHsv.addView(srcTv);
+        sourceScroll.addView(srcHsv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        boolean webReady = false;
+        try {
+            final WebView wv = new WebView(this);
+            wv.setBackgroundColor(pal.dark ? 0xFF111214 : Color.WHITE);
+            WebSettings s = wv.getSettings();
+            s.setJavaScriptEnabled(true);
+            s.setDomStorageEnabled(true);
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(true);
+            s.setBuiltInZoomControls(true);
+            s.setDisplayZoomControls(false);
+            s.setAllowFileAccess(false);
+            s.setAllowContentAccess(false);
+            s.setBlockNetworkLoads(true);
+            s.setBlockNetworkImage(true);
+            s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                    Uri u = (req != null) ? req.getUrl() : null;
+                    String scheme = (u != null) ? u.getScheme() : null;
+                    if (scheme != null && !scheme.equalsIgnoreCase("about") && !scheme.equalsIgnoreCase("data")) {
+                        return new WebResourceResponse("text/plain", "utf-8", 403, "Offline Sandbox",
+                                null, new ByteArrayInputStream(new byte[0]));
+                    }
+                    return null;
+                }
+
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                    Uri u = (req != null) ? req.getUrl() : null;
+                    String sUrl = (u != null) ? u.toString().toLowerCase(Locale.US) : "";
+                    if (!sUrl.startsWith("about:blank") && !sUrl.startsWith("data:")) {
+                        Toast.makeText(MainActivity.this, "离线沙箱已拦截外部跳转", Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+                    Toast.makeText(MainActivity.this, message != null ? message : "", Toast.LENGTH_SHORT).show();
+                    if (result != null) result.confirm();
+                    return true;
+                }
+            });
+
+            wv.loadDataWithBaseURL("about:blank", preparedHtml, "text/html", "UTF-8", null);
+            artifactWebView = wv;
+            webReady = true;
+
+            content.addView(wv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            reloadBtn.setOnClickListener(v -> {
+                if (artifactWebView != null) {
+                    artifactWebView.loadDataWithBaseURL("about:blank", preparedHtml, "text/html", "UTF-8", null);
+                }
+            });
+        } catch (Throwable t) {
+            Toast.makeText(this, "系统 WebView 不可用，已切换源码视图", Toast.LENGTH_SHORT).show();
+        }
+
+        content.addView(sourceScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (!webReady) {
+            sourceScroll.setVisibility(View.VISIBLE);
+            modeBtn.setVisibility(View.GONE);
+            reloadBtn.setVisibility(View.GONE);
+        } else {
+            final boolean[] showSrc = new boolean[]{false};
+            modeBtn.setOnClickListener(v -> {
+                showSrc[0] = !showSrc[0];
+                if (showSrc[0]) {
+                    if (artifactWebView != null) artifactWebView.setVisibility(View.GONE);
+                    sourceScroll.setVisibility(View.VISIBLE);
+                    modeBtn.setText("预览");
+                } else {
+                    sourceScroll.setVisibility(View.GONE);
+                    if (artifactWebView != null) artifactWebView.setVisibility(View.VISIBLE);
+                    modeBtn.setText("源码");
+                }
+            });
+        }
+
+        container.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        artifactOverlay.addView(container, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        artifactOverlay.animate().cancel();
+        artifactOverlay.setAlpha(0f);
+        artifactOverlay.setVisibility(View.VISIBLE);
+        artifactOverlay.animate().alpha(1f).setDuration(160L).start();
+        artifactOpen = true;
+    }
+
+    private void closeArtifactPreview() {
+        if (artifactOverlay == null) return;
+        artifactOpen = false;
+        artifactOverlay.animate().cancel();
+        artifactOverlay.setVisibility(View.GONE);
+        artifactOverlay.removeAllViews();
+        destroyArtifactWebView();
+    }
+
+    // =========================================================================
     // ENGINE LIFECYCLE, HEALTH POLLING & SYSTEM UTILS
     // =========================================================================
     private void startEngineFromUi() {
@@ -2742,15 +3258,24 @@ public class MainActivity extends Activity {
             requestStoragePerm();
             return;
         }
-        if (!new File(EngineService.MODEL_HEX).exists()) {
-            Toast.makeText(this, "未找到模型文件: " + EngineService.MODEL_HEX, Toast.LENGTH_LONG).show();
+        String path = selectedModelPath;
+        if (path == null || !new File(path).exists()) {
+            List<ModelEntry> avail = scanLocalModels();
+            if (!avail.isEmpty()) {
+                path = avail.get(0).path;
+                saveSelectedModel(path);
+            }
+        }
+        if (path == null || !new File(path).exists()) {
+            Toast.makeText(this, "未找到模型文件: " + (path != null ? path : EngineService.MODEL_HEX), Toast.LENGTH_LONG).show();
             return;
         }
         if (!new File(EngineService.MODEL_PLE).exists()) {
             Toast.makeText(this, "未找到 Engram 分片: " + EngineService.MODEL_PLE, Toast.LENGTH_LONG).show();
             return;
         }
-        startEngineWith(PRESET_KEYS[selectedPresetIdx], Integer.MIN_VALUE);
+        pendingSwitchModelPath = null;
+        startEngineWith(PRESET_KEYS[selectedPresetIdx], Integer.MIN_VALUE, path);
     }
 
     private void tryBindRunningEngine() {
@@ -2768,26 +3293,46 @@ public class MainActivity extends Activity {
         engineBinder = null;
     }
 
-    private void startEngineWith(String preset, int nDraftOverride) {
+    private void startEngineWith(String preset, int nDraftOverride, String modelPath) {
+        dispatchEngineStartOrSwitch(EngineService.ACTION_START, preset, nDraftOverride, modelPath);
+    }
+
+    private void dispatchEngineStartOrSwitch(String action, String preset, int nDraftOverride, String modelPath) {
+        String mp = (modelPath != null && !modelPath.trim().isEmpty()) ? modelPath.trim() : selectedModelPath;
         runningPresetKey = preset;
+        runningModelPath = mp;
         engineStarting = true;
         engineHealthy = false;
         refreshUiState();
 
         Intent i = new Intent(this, EngineService.class);
-        i.setAction(EngineService.ACTION_START);
+        i.setAction(action);
         i.putExtra(EngineService.EXTRA_PRESET, preset);
+        i.putExtra(EngineService.EXTRA_MODEL_PATH, mp);
         if (nDraftOverride != Integer.MIN_VALUE) {
             i.putExtra(EngineService.EXTRA_NDRAFT, nDraftOverride);
         }
-        startForegroundService(i);
-        tryBindRunningEngine();
+        try {
+            startForegroundService(i);
+            tryBindRunningEngine();
+        } catch (Throwable t) {
+            engineStarting = false;
+            engineHealthy = false;
+            refreshUiState();
+            Toast.makeText(this, "后台受限，请回到前台再切换引擎", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void stopEngine() {
+        stopEngineInternal(true);
+    }
+
+    private void stopEngineInternal(boolean clearPendingSwitch) {
+        if (clearPendingSwitch) pendingSwitchModelPath = null;
         abortGeneration();
         unbindEngineService();
         runningPresetKey = null;
+        runningModelPath = null;
         engineStarting = false;
         engineHealthy = false;
         refreshUiState();
@@ -2815,6 +3360,10 @@ public class MainActivity extends Activity {
                         st = r.readInt();
                         String p = r.readString();
                         if (p != null) runningPresetKey = p;
+                        try {
+                            String mp = r.readString();
+                            if (mp != null && !mp.isEmpty()) runningModelPath = mp;
+                        } catch (Throwable ignored) {}
                     }
                 } catch (Throwable ignored) {
                 } finally {
@@ -2924,6 +3473,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (artifactOpen) {
+            closeArtifactPreview();
+            return;
+        }
         if (modalOpen) {
             closeCenterModal(null);
             return;
@@ -2941,6 +3494,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroyArtifactWebView();
         abortGeneration();
         unbindEngineService();
         drawerPhysics.cancel();

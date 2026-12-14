@@ -15,20 +15,25 @@ import android.os.PowerManager;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Isolated :engine foreground service hosting bare-metal Hexagon v81 HMX via Direct JNI + Android Binder IPC.
  * Zero HTTP server, zero TCP loopback ports, instant 8+ GB kernel RAM reclaim on Stop!
  */
 public class EngineService extends Service {
-    public static final String ACTION_START = "com.qwen4.local.ACTION_START";
-    public static final String ACTION_STOP  = "com.qwen4.local.ACTION_STOP";
+    public static final String ACTION_START  = "com.qwen4.local.ACTION_START";
+    public static final String ACTION_SWITCH = "com.qwen4.local.ACTION_SWITCH";
+    public static final String ACTION_STOP   = "com.qwen4.local.ACTION_STOP";
 
-    public static final String EXTRA_PRESET = "preset";
-    public static final String EXTRA_PORT   = "port";
-    public static final String EXTRA_NDRAFT = "ndraft";
+    public static final String EXTRA_PRESET     = "preset";
+    public static final String EXTRA_PORT       = "port";
+    public static final String EXTRA_NDRAFT     = "ndraft";
+    public static final String EXTRA_MODEL_PATH = "model_path";
 
-    public static final String MODEL_HEX = "/sdcard/Models/Qwen4/Qwen4-35B-A3B-Heretic-v3-HMX.q4hex";
+    public static final String MODELS_DIR = "/sdcard/Models/Qwen4";
+    public static final String MODEL_HEX  = "/sdcard/Models/Qwen4/Qwen4-35B-A3B-Heretic-v3-HMX.q4hex";
     public static final String MODEL_PLE = "/sdcard/Models/Qwen4/Qwen4-35B-A3B-Full40-HMX-Compact-00002-of-00002.gguf";
     public static final String MODEL_DF2 = "/sdcard/Models/Qwen4/Qwen4-35B-A3B-Dflash2-HMX.q4df2";
 
@@ -82,8 +87,10 @@ public class EngineService extends Service {
     private PowerManager.WakeLock wakeLock;
     private volatile int state = STATE_IDLE;
     private volatile String activePreset = "heretic_df2";
+    private volatile String activeModelPath = MODEL_HEX;
     private volatile boolean stopping = false;
-    private Thread loadThread;
+    private volatile long opGen = 0L;
+    private final ExecutorService workerExec = Executors.newSingleThreadExecutor();
 
     private final Binder binder = new Binder() {
         @Override
@@ -93,6 +100,7 @@ public class EngineService extends Service {
                 reply.writeNoException();
                 reply.writeInt(state);
                 reply.writeString(activePreset);
+                reply.writeString(activeModelPath);
                 return true;
             }
             if (code == TX_ABORT) {
@@ -243,11 +251,18 @@ public class EngineService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (ACTION_STOP.equals(intent.getAction())) {
-            new Thread(this::stopEngineCleanly, "Qwen4StopThread").start();
+        String action = intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            opGen++;
+            stopping = true;
+            state = STATE_IDLE;
+            nativeAbortGeneration();
+            workerExec.execute(this::stopEngineCleanly);
             return START_NOT_STICKY;
         }
-        if (!ACTION_START.equals(intent.getAction())) {
+        boolean isStart  = ACTION_START.equals(action);
+        boolean isSwitch = ACTION_SWITCH.equals(action);
+        if (!isStart && !isSwitch) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -255,20 +270,32 @@ public class EngineService extends Service {
         String preset = intent.hasExtra(EXTRA_PRESET) ? intent.getStringExtra(EXTRA_PRESET) : "heretic_df2";
         int defaultDraft = "heretic_pure".equals(preset) ? 0 : -1;
         int nDraft = intent.getIntExtra(EXTRA_NDRAFT, defaultDraft);
-        activePreset = preset;
+        String reqModel = intent.hasExtra(EXTRA_MODEL_PATH) ? intent.getStringExtra(EXTRA_MODEL_PATH) : null;
+        if (reqModel == null || reqModel.trim().isEmpty()) reqModel = MODEL_HEX;
 
-        Notification n = buildNotification(preset);
+        boolean busy = (state == STATE_LOADING || state == STATE_READY);
+        boolean sameConfig = reqModel.equals(activeModelPath) && preset.equals(activePreset);
+        if (isStart && busy && sameConfig) {
+            return START_NOT_STICKY;
+        }
+
+        final long myGen = ++opGen;
+        activePreset = preset;
+        activeModelPath = reqModel;
+        final String finalModelPath = reqModel;
+
+        Notification n = buildNotification(preset, finalModelPath);
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
             startForeground(NOTIF_ID, n);
         }
 
-        if (state == STATE_LOADING || state == STATE_READY) {
-            return START_NOT_STICKY;
-        }
         state = STATE_LOADING;
         stopping = false;
+        if (busy) {
+            nativeAbortGeneration();
+        }
 
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
@@ -280,19 +307,25 @@ public class EngineService extends Service {
         final String finalDf2 = useDf2 ? MODEL_DF2 : "";
         final int finalDraft = useDf2 ? nDraft : 0;
 
-        loadThread = new Thread(() -> {
+        workerExec.execute(() -> {
+            if (stopping || myGen != opGen) return;
+            try {
+                nativeAbortGeneration();
+                nativeUnloadEngine();
+                Thread.sleep(200);
+            } catch (Throwable ignored) {}
+            if (stopping || myGen != opGen) return;
             String libDir = getApplicationInfo().nativeLibraryDir;
             File logDir = getExternalFilesDir(null);
             File logFile = new File(logDir != null ? logDir : getFilesDir(), "engine.log");
-            int rc = nativeLoadEngine(MODEL_HEX, MODEL_PLE, finalDf2, libDir, logFile.getAbsolutePath(), finalDraft);
-            if (rc == 0 && !stopping) {
+            int rc = nativeLoadEngine(finalModelPath, MODEL_PLE, finalDf2, libDir, logFile.getAbsolutePath(), finalDraft);
+            if (rc == 0 && !stopping && myGen == opGen) {
                 state = STATE_READY;
-            } else {
+            } else if (myGen == opGen) {
                 state = stopping ? STATE_IDLE : STATE_ERROR;
                 releaseAndStopService();
             }
-        }, "Qwen4LoadThread");
-        loadThread.start();
+        });
 
         return START_NOT_STICKY;
     }
@@ -303,9 +336,6 @@ public class EngineService extends Service {
         try {
             nativeAbortGeneration();
             nativeUnloadEngine();
-            if (loadThread != null && loadThread.isAlive()) {
-                loadThread.join(2500);
-            }
         } catch (Throwable ignored) {}
         releaseAndStopService();
     }
@@ -324,6 +354,9 @@ public class EngineService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        opGen++;
+        stopping = true;
+        workerExec.shutdownNow();
         try {
             nativeAbortGeneration();
             nativeUnloadEngine();
@@ -343,7 +376,17 @@ public class EngineService extends Service {
         }
     }
 
-    private Notification buildNotification(String preset) {
+    public static String shortModelLabel(String path) {
+        if (path == null) return "Qwen4";
+        String low = path.toLowerCase(java.util.Locale.US);
+        if (low.contains("official")) return "官方原版";
+        if (low.contains("huihui"))   return "Huihui";
+        if (low.contains("heretic"))  return "Heretic-v3";
+        int sl = path.lastIndexOf('/');
+        return (sl >= 0 && sl + 1 < path.length()) ? path.substring(sl + 1) : path;
+    }
+
+    private Notification buildNotification(String preset, String modelPath) {
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.putExtra("autostart", false);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, openIntent,
@@ -355,8 +398,9 @@ public class EngineService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
         String modeLabel = "heretic_pure".equals(preset) ? "HMX 纯净" : "HMX + DFlash-2";
+        String modelTag = shortModelLabel(modelPath);
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Qwen4 本地引擎运行中")
+                .setContentTitle("Qwen4 本地引擎 · " + modelTag)
                 .setContentText("Hexagon v81 · " + modeLabel + " · 直连无网络")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentIntent(openPi)

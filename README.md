@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B-Hexagon-v81
 
-Bare-metal Qualcomm **Hexagon v81 NPU** inference engine and 100% offline pure-native Android chat app (`Qwen4Chat`) for running **Qwen4-35B-A3B** (40 layers: 30 Gated DeltaNet + 10 QSA sparse attention + 4-way Hyper-Connections + 256-choose-8 MoE + 20.5B UFS-streamed Engram) directly on unrooted **Snapdragon 8 Elite Gen 5 (`SM8850`)** phones.
+Bare-metal Qualcomm **Hexagon v81 NPU** inference engine and 100% offline Android chat app (`Qwen4Chat`) for running **Qwen4-35B-A3B** (40 layers: 30 Gated DeltaNet + 10 QSA sparse attention + 4-way Hyper-Connections + 256-choose-8 MoE + 20.5B UFS-streamed Engram) directly on unrooted **Snapdragon 8 Elite Gen 5 (`SM8850`)** phones.
 
-> **项目简介（中文）**：面向未 Root 骁龙 8 Elite Gen 5（`SM8850` / Hexagon v81 NPU）手机的 100% 全无损裸机 DSP 推理引擎与纯原生全离线安卓客户端（`Qwen4Chat`，零 WebView / 零 HTTP 代理 / 无网络权限），通过 40-bit 多 Slab 映射与 UFS 4.1 零内存占用异步预取，在 16 GB 手机上实现 Qwen4-35B-A3B 的整图全 NPU 推理。
+> **项目简介（中文）**：面向未 Root 骁龙 8 Elite Gen 5（`SM8850` / Hexagon v81 NPU）手机的 100% 全无损裸机 DSP 推理引擎与纯原生全离线安卓客户端（`Qwen4Chat`，聊天流零 WebView、零 HTTP 代理、零 `INTERNET` 权限，另提供按需创建/销毁的无网络沙箱 HTML/SVG Artifact 预览），支持 App 内热切换 **Official / Heretic-v3 / Huihui** 三款模型并在停止时秒级释放约 8–10 GB 内存。
 
 ---
 
@@ -14,29 +14,32 @@ Bare-metal Qualcomm **Hexagon v81 NPU** inference engine and 100% offline pure-n
   - Custom packed weight format tailored for Hexagon v81 HVX/HMX and 8 MB VTCM, supporting 40-bit extended DSP VA across 256 MB slabs so all 40 layers fit in DSP memory with zero CPU layer fallback.
   - Parallel host-side UFS 4.1 async prefetch for the 20.5B Engram table (`per_layer_tok_embd`), hiding flash latency behind DSP compute with zero permanent RAM footprint for Engram weights.
 - **M3 — 100% Lossless Kernel Tuning & Pure-Native `Qwen4Chat` Android App (`qwen4-app`)**:
-  - Strictly lossless DSP micro-kernels (`NUM_THREADS=8`, zero-spill SW-pipelined `vlut16` batch dequantizers, persistent single-`pool_run` MoE & HC workers, zero-spill GDN recurrence, fused QSA heads, draft-only self-adaptive LM_Head vocab slice with full 248,320-vocab target verification) + DFlash-2 speculative verification.
-  - Pure-native Android UI (`com.qwen4.local`) running the engine in an isolated `:engine` process via **Direct JNI + Binder IPC** (`WebViews: 0`, zero HTTP server, zero `INTERNET` permission, `<uses-native-library android:name="libcdsprpc.so"/>`), 5-level thinking budget (`0/256/512/1536/-1`) with official Qwen4 sampling recipes & anti-loop guard, incremental Markdown/code highlighting, and instant RAM reclamation when stopped.
+  - Strictly lossless DSP micro-kernels (`NUM_THREADS=8`, zero-spill SW-pipelined `vlut16` batch dequantizers, persistent single-`pool_run` MoE & HC workers, pure-FP32 zero-spill GDN recurrence state (`192 MiB`), fused QSA heads, full 248,320-vocab LM_Head) + DFlash-2 speculative verification.
+  - Multi-model `.q4hex` packer (`qwen4_pack.c`, `qwen4_pack_quants.h`, `iq_tables_extra.h`): supports `Q6_K`, `IQ2_XS`, `IQ3_XXS`, `IQ2_S`, layer-aware `Q2_K`/`IQ2_XXS`/`Q1_0` MoE packing, and `"none"` LoRA mode (`Official` / `Heretic-v3` / `Huihui`).
+  - Exact Qwen4 Unicode BPE pre-tokenizer state machine (`qwen4_bpe.h`): prevents CJK/Japanese mid-word chopping and preserves 20.5B Engram n-gram lookups on long non-English prompts.
+  - Pure-native Android chat feed (`com.qwen4.local`) running the engine in an isolated `:engine` process via **Direct JNI + Binder IPC** (`ZERO HTTP server`, `ZERO INTERNET permission`, `<uses-native-library android:name="libcdsprpc.so"/>`), in-App zero-crash multi-model hot-switcher, 5-level thinking budget (`0/256/512/1536/-1`) with official Qwen4 sampling recipes (`Presence=0.60` default for Thinking ON) & expanded anti-loop guard, incremental Markdown/code highlighting, and an on-demand offline HTML/SVG Artifact sandbox (`WebView` created only on preview tap and destroyed on close).
 
 ---
 
 ## Verified Hardware Measurements (Xiaomi 17, `SM8850`)
 
-All figures below were **measured directly on an unrooted Xiaomi 17** (`SM8850`, 16 GB LPDDR5X-5333, 512 GB UFS 4.1, Android 17 / SDK 37, SELinux Enforcing):
+All figures below were **measured directly on an unrooted Xiaomi 17** (`SM8850`, 16 GB LPDDR5X-5333, 512 GB UFS 4.1):
 
 - **M0 Bare-Metal Hexagon v81 Microbenchmark**:
   - **DMA64 Bandwidth**: **70.12 GB/s** (2–4 threads, 256 KB chunks, DSP ~2112 MHz)
   - **HMX FP16 Compute**: **24.74 TFLOPS** (`err=0x0`)
   - **40-bit Extended VA Capacity**: **9.00 GB** mapped cleanly across **36 × 256 MB slabs**
-- **M2/M3 Whole-Graph 100% Lossless Verified Performance** (full Top-8 MoE, untouched FP16 HMX target weights, full 248,320 target LM_Head, `--verify-batch mismatches=0`):
-  - **Model Load Time**: **~4.3–5.4 s** CLI / **~7.1 s** App to map all **40 layers** (**35 slabs**, **7.89 GiB**) + DFlash-2 (`136.15 MiB`) directly into Hexagon v81 40-bit VA with **zero CPU fallback**
-  - **20.5B Engram UFS Overlap**: Measured `PLE_wait = 0.002 ms/step` (flash lookup hidden behind DSP compute)
-  - **Code Python LRU (`ndraft=4`, 256 tok, DFlash-2 + Engram)**: **33.49 tok/s** (**4.01×** vs `8.35 tok/s` `llama.cpp` baseline; `draft=5.93 ms`, `verify=73.43 ms`, `avg_acc=2.89`)
-  - **Code Python LRU (`ndraft=5`, 256 tok)**: **32.79 tok/s** (`avg_acc=3.04`)
-  - **Pure HMX `B=1` (`--no-df2`, no speculation)**: **22.62 tok/s** cool / **22.27–22.32 tok/s** warm (**2.71×** baseline)
-  - **Chinese Prose (128 tok)**: **22.01–22.15 tok/s** Pure `B=1` / **16.67–18.62 tok/s** `ndraft=4`
-  - **English Prose / Abliterated (128 tok, `ndraft=4`)**: **20.32 tok/s** English / **20.82 tok/s** Abliterated (zero-refusal)
-  - **Long Prefill (`B=24`, 294 tok with 20.5B UFS Engram)**: **128.84 tok/s**
-  - **Pure-Native `Qwen4Chat` App**: `WebViews: 0`, `~58 MB` idle UI PSS, Stop Engine instant `+8.72 GB` RAM reclaim (`2.02 GB -> 10.74 GB`, `0` residual processes)
+- **3-Model Head-to-Head Verification (Pure FP32 GDN + Fixed BPE Pre-Tokenizer + DFlash-2, `--verify-batch mismatches=0` on all 3)**:
+
+| Model | DSP RAM (Slabs) | Quicksort (`ndraft=4`) | Pure `B=1` (`--no-df2`) | Riddle (`budget=512`, `Pres=0.6`) | Snail Math (`budget=512`) | Python LRU (`budget=256`) | Long JP → CN (`budget=512`, `Pres=0.6`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Heretic-v3** (`Compact` + LoRA) | `7.89 GiB` (`35`) | **38.80 tok/s** (`PF 92.93`, `acc=3.52`) | **21.44 tok/s** | **21.15 tok/s** (`55` think, `0x0`, `人`) | **20.46 tok/s** (`408` think, `0x0`, **`第 8 天`**) | **20.70 tok/s** (`256` think, `0x9`) | **16.75 tok/s** (`PF 106.26`, `372` think, `0x0`, OK) |
+| **Official** (`Compact`, no LoRA) | `7.89 GiB` (`35`) | **28.89 tok/s** (`PF 88.55`, `acc=3.06`) | — | **20.45 tok/s** (`259` think, `0x0`, `人`) | **19.46 tok/s** (`--no-df2`, `512` think, `0x9`, `11 days`) | **20.57 tok/s** (`172` think, `0x8`) | **17.53 tok/s** (`PF 103.18`, `267` think, `0x0`, OK) |
+| **Huihui** (`UD-IQ2_XXS` layer-aware) | `8.31 GiB` (`38`) | **32.34 tok/s** (`PF 80.75`, `acc=3.39`) | **19.66 tok/s** | **19.35 tok/s** (`131` think, `0x0`, `人`) | **20.13 tok/s** (`317` think, `0x6` loop stopped) | **23.68 tok/s** (`256` think, `0x9`, clean code) | **14.39 tok/s** (`PF 78.35`, `333` think, `0x0`, OK) |
+
+- **`Qwen4Chat` App Resource & Switching Lifecycle**:
+  - In-App hot-switch (`Official` READY `8.75s` -> `Heretic-v3` READY `6.10s`) and `Huihui` (`38` slabs, READY `10.02s`) verified with **0 crashes** (`logcat -b crash` empty).
+  - Stop Engine reclaims memory cleanly to **`10.02–10.60 GB` `MemAvailable`** (`0` residual `:engine` processes).
 
 ---
 

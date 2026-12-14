@@ -13,7 +13,7 @@
 #include <math.h>
 #include <windows.h>
 
-#include "../common/qwen4_quants.h"
+#include "qwen4_pack_quants.h"
 #include "../common/qwen4_gguf.h"
 #include "qwen4_format.h"
 
@@ -30,6 +30,10 @@ static lora_pair_t g_loras[64];
 static int g_n_loras = 0;
 
 static void load_loras(const char * path) {
+    if (!path || strcmp(path, "none") == 0 || strcmp(path, "-") == 0) {
+        printf("No LoRA specified -> packing pure base weights (abliterated_heretic_v3=0)\n");
+        return;
+    }
     q4_gguf_file_t lg;
     if (q4_gguf_open(&lg, path, 0) != 0) { fprintf(stderr, "FATAL: open lora %s\n", path); exit(1); }
     for (uint32_t i = 0; i + 1 < lg.n_tensors; i += 2) {
@@ -181,10 +185,50 @@ static void pack_f32(slab_writer_t * sw, const q4_gguf_file_t * g, const uint8_t
     if (!t) { fprintf(stderr, "FATAL: missing %s\n", name); exit(1); }
     size_t total_elems = (size_t)n_in * (size_t)n_out;
     uint8_t * dst = sw_alloc(sw, total_elems * 4u, tref, Q4HEX_F32, n_in, n_out, n_in * 4u, 0);
-    q4_dequant_row(t->type, map1 + t->offset, (float *)dst, total_elems);
+    pack_dequant_row(t->type, map1 + t->offset, (float *)dst, total_elems);
 }
 
-// Pack dense matrix [n_out, n_in] -> Q4HEX_Q4_64, baking Heretic-v3 LoRA if present!
+// Parallel row worker for dense Q4_64 packing (speeds up output_lo/hi & Q6_K dense projections ~10x!)
+typedef struct {
+    const uint8_t *    src_base;
+    uint8_t *          dst;
+    const lora_pair_t * lora;
+    int                src_type;
+    size_t             src_rb;
+    uint32_t           n_in;
+    uint32_t           row_start;
+    uint32_t           row_count;
+    uint32_t           dst_rb;
+    volatile LONG      next_r;
+} dense_pack_ctx_t;
+
+static DWORD WINAPI dense_pack_worker(LPVOID arg) {
+    dense_pack_ctx_t * c = (dense_pack_ctx_t *)arg;
+    float row_f32[8192];
+    for (;;) {
+        LONG r0 = InterlockedExchangeAdd(&c->next_r, 16);
+        if (r0 >= (LONG)c->row_count) break;
+        LONG r1 = r0 + 16;
+        if (r1 > (LONG)c->row_count) r1 = (LONG)c->row_count;
+        for (LONG r = r0; r < r1; ++r) {
+            uint32_t gr = c->row_start + (uint32_t)r;
+            pack_dequant_row(c->src_type, c->src_base + (size_t)gr * c->src_rb, row_f32, c->n_in);
+            if (c->lora) {
+                int rank = c->lora->rank;
+                const float * b_row = c->lora->B + (size_t)gr * rank;
+                for (int k = 0; k < rank; ++k) {
+                    float bk = b_row[k];
+                    const float * a_row = c->lora->A + (size_t)k * c->n_in;
+                    for (uint32_t j = 0; j < c->n_in; ++j) row_f32[j] += bk * a_row[j];
+                }
+            }
+            quantize_row_q4_64(row_f32, c->dst + (size_t)r * c->dst_rb, c->n_in);
+        }
+    }
+    return 0;
+}
+
+// Pack dense matrix [n_out, n_in] -> Q4HEX_Q4_64, baking LoRA if present!
 // Supports optional row slicing [row_start .. row_start + row_count) for output_lo / output_hi!
 static void pack_q4_64_slice(slab_writer_t * sw, const q4_gguf_file_t * g, const uint8_t * map1,
                              const char * name, uint32_t n_in, uint32_t row_start, uint32_t row_count, q4hex_tref_t * tref) {
@@ -195,57 +239,155 @@ static void pack_q4_64_slice(slab_writer_t * sw, const q4_gguf_file_t * g, const
         printf("    [HERETIC-V3 BAKE] %s (rank=%d, %ux%u)\n", name, lora->rank, row_count, n_in);
     }
     uint32_t dst_rb = q4hex_q4_64_row_bytes(n_in);
-    size_t src_rb = q4_ggml_row_bytes(t->type, n_in);
+    size_t src_rb = pack_ggml_row_bytes(t->type, n_in);
+    if (src_rb == 0) { fprintf(stderr, "FATAL: unsupported dense type %d for %s\n", t->type, name); exit(1); }
     uint8_t * dst = sw_alloc(sw, (size_t)row_count * dst_rb, tref, Q4HEX_Q4_64, n_in, row_count, dst_rb, 0);
-    const uint8_t * src_base = map1 + t->offset;
 
-    float row_f32[8192];
-    for (uint32_t r = 0; r < row_count; ++r) {
-        uint32_t gr = row_start + r;
-        q4_dequant_row(t->type, src_base + (size_t)gr * src_rb, row_f32, n_in);
-        if (lora) {
-            int rank = lora->rank;
-            const float * b_row = lora->B + (size_t)gr * rank;
-            for (int k = 0; k < rank; ++k) {
-                float bk = b_row[k];
-                const float * a_row = lora->A + (size_t)k * n_in;
-                for (uint32_t j = 0; j < n_in; ++j) row_f32[j] += bk * a_row[j];
-            }
-        }
-        quantize_row_q4_64(row_f32, dst + (size_t)r * dst_rb, n_in);
+    dense_pack_ctx_t ctx = { map1 + t->offset, dst, lora, t->type, src_rb, n_in, row_start, row_count, dst_rb, 0 };
+    if (row_count >= 512) {
+        HANDLE th[12];
+        for (int i = 0; i < 12; ++i) th[i] = CreateThread(NULL, 0, dense_pack_worker, &ctx, 0, NULL);
+        WaitForMultipleObjects(12, th, TRUE, INFINITE);
+        for (int i = 0; i < 12; ++i) CloseHandle(th[i]);
+    } else {
+        dense_pack_worker(&ctx);
     }
 }
 
-// Pack MoE expert tensor [256, n_out, n_in] LOSSLESSLY (Q1_0 / IQ2_XXS / Q2_K)!
-static void pack_moe_lossless(slab_writer_t * sw, const q4_gguf_file_t * g, const uint8_t * map1,
-                              const char * name, uint32_t n_in, uint32_t n_out, q4hex_tref_t * tref) {
+typedef struct {
+    const uint8_t * src;
+    uint8_t *       dst;
+    int             src_type;
+    uint32_t        dst_dtype;
+    uint32_t        n_in;
+    uint32_t        n_out;
+    size_t          src_rb;
+    size_t          src_exp_bytes;
+    uint32_t        dst_rb;
+    uint32_t        dst_exp_bytes;
+    volatile LONG   next_e;
+} moe_pack_ctx_t;
+
+static DWORD WINAPI moe_pack_worker(LPVOID arg) {
+    moe_pack_ctx_t * c = (moe_pack_ctx_t *)arg;
+    float row_f32[8192];
+    for (;;) {
+        LONG e = InterlockedExchangeAdd(&c->next_e, 1);
+        if (e >= Q4_N_EXPERTS) break;
+        const uint8_t * se = c->src + (size_t)e * c->src_exp_bytes;
+        uint8_t * de = c->dst + (size_t)e * c->dst_exp_bytes;
+        for (uint32_t r = 0; r < c->n_out; ++r) {
+            pack_dequant_row(c->src_type, se + (size_t)r * c->src_rb, row_f32, c->n_in);
+            uint8_t * out_r = de + (size_t)r * c->dst_rb;
+            if (c->dst_dtype == Q4HEX_Q1_128)      pack_quant_q1_0(row_f32, out_r, c->n_in);
+            else if (c->dst_dtype == Q4HEX_Q2_K)   pack_quant_q2_k(row_f32, out_r, c->n_in);
+            else if (c->dst_dtype == Q4HEX_IQ2_XXS) pack_quant_iq2_xxs(row_f32, out_r, c->n_in);
+        }
+    }
+    return 0;
+}
+
+// Pack MoE expert tensor [256, n_out, n_in]:
+//   - Official/Heretic-v3 (Compact GGUF): 100% lossless memcpy of Q1_0 / IQ2_XXS / Q2_K!
+//   - Huihui mixed UD-IQ2_XXS GGUF: IQ3_XXS/IQ2_S -> Q2_K, down_exps & blk24..31 -> IQ2_XXS, blk4..23 gate/up -> Q1_0!
+static void pack_moe_smart(slab_writer_t * sw, const q4_gguf_file_t * g, const uint8_t * map1,
+                           const char * name, int il, int is_down, int mixed_mode,
+                           uint32_t n_in, uint32_t n_out, q4hex_tref_t * tref) {
     const q4_gguf_tensor_t * t = q4_gguf_find(g, name);
     if (!t) { fprintf(stderr, "FATAL: missing %s\n", name); exit(1); }
+
     uint32_t dtype;
-    if (t->type == Q4_GGML_Q1_0)         dtype = Q4HEX_Q1_128;
-    else if (t->type == Q4_GGML_IQ2_XXS) dtype = Q4HEX_IQ2_XXS;
-    else if (t->type == Q4_GGML_Q2_K)    dtype = Q4HEX_Q2_K;
-    else { fprintf(stderr, "FATAL: unexpected MoE type %d for %s\n", t->type, name); exit(1); }
+    if (!mixed_mode) {
+        if (t->type == Q4_GGML_Q1_0)         dtype = Q4HEX_Q1_128;
+        else if (t->type == Q4_GGML_IQ2_XXS) dtype = Q4HEX_IQ2_XXS;
+        else if (t->type == Q4_GGML_Q2_K)    dtype = Q4HEX_Q2_K;
+        else { fprintf(stderr, "FATAL: unexpected MoE type %d for %s\n", t->type, name); exit(1); }
+    } else {
+        if (t->type == Q4_GGML_Q2_K || t->type == Q4_GGML_IQ3_XXS || t->type == Q4_GGML_IQ2_S || t->type == Q4_GGML_Q4_K) {
+            dtype = Q4HEX_Q2_K;
+        } else if (t->type == Q4_GGML_IQ2_XXS) {
+            dtype = (!is_down && il >= 4 && il <= 23) ? Q4HEX_Q1_128 : Q4HEX_IQ2_XXS;
+        } else if (t->type == Q4_GGML_IQ2_XS) {
+            dtype = Q4HEX_IQ2_XXS;
+        } else if (t->type == Q4_GGML_Q1_0) {
+            dtype = Q4HEX_Q1_128;
+        } else {
+            fprintf(stderr, "FATAL: unsupported MoE type %d for %s\n", t->type, name); exit(1);
+        }
+    }
 
     uint32_t rb = q4hex_row_bytes(dtype, n_in);
     uint32_t exp_bytes = n_out * rb;
     size_t total = (size_t)Q4_N_EXPERTS * exp_bytes;
     uint8_t * dst = sw_alloc(sw, total, tref, dtype, n_in, n_out, rb, exp_bytes);
-    memcpy(dst, map1 + t->offset, total);
+
+    int exact_same =
+        (t->type == Q4_GGML_Q1_0    && dtype == Q4HEX_Q1_128) ||
+        (t->type == Q4_GGML_IQ2_XXS && dtype == Q4HEX_IQ2_XXS) ||
+        (t->type == Q4_GGML_Q2_K    && dtype == Q4HEX_Q2_K);
+    if (exact_same) {
+        memcpy(dst, map1 + t->offset, total);
+        return;
+    }
+
+    size_t src_rb = pack_ggml_row_bytes(t->type, n_in);
+    moe_pack_ctx_t ctx = { map1 + t->offset, dst, t->type, dtype, n_in, n_out, src_rb, (size_t)n_out * src_rb, rb, exp_bytes, 0 };
+    HANDLE th[16];
+    for (int i = 0; i < 16; ++i) th[i] = CreateThread(NULL, 0, moe_pack_worker, &ctx, 0, NULL);
+    WaitForMultipleObjects(16, th, TRUE, INFINITE);
+    for (int i = 0; i < 16; ++i) CloseHandle(th[i]);
+}
+
+static int run_quant_selftest(void) {
+    pack_iq2_init();
+    float ref[2048], dq[2048];
+    uint8_t qbuf[2048];
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < 2048; ++i) {
+        float s = 0.0f;
+        for (int k = 0; k < 6; ++k) { rng = rng * 1664525u + 1013904223u; s += ((rng >> 8) & 0xFFFF) / 65535.0f - 0.5f; }
+        ref[i] = s * 0.05f;
+    }
+    const char * names[3] = { "Q1_0", "IQ2_XXS", "Q2_K" };
+    int dtypes[3] = { Q4_GGML_Q1_0, Q4_GGML_IQ2_XXS, Q4_GGML_Q2_K };
+    for (int m = 0; m < 3; ++m) {
+        if (m == 0) pack_quant_q1_0(ref, qbuf, 2048);
+        else if (m == 1) pack_quant_iq2_xxs(ref, qbuf, 2048);
+        else pack_quant_q2_k(ref, qbuf, 2048);
+        q4_dequant_row(dtypes[m], qbuf, dq, 2048);
+        double se = 0, ss = 0;
+        for (int i = 0; i < 2048; ++i) { double d = ref[i] - dq[i]; se += d * d; ss += (double)ref[i] * ref[i]; }
+        double sqnr = 10.0 * log10(ss / (se + 1e-18));
+        printf("[SelfTest] %-7s round-trip SQNR = %.2f dB\n", names[m], sqnr);
+        if (sqnr < (m == 0 ? 4.0 : 8.0)) return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char ** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) return run_quant_selftest();
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <shard1.gguf> <heretic_lora.gguf> <output.q4hex>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <shard1.gguf> <heretic_lora.gguf|none> <output.q4hex>\n", argv[0]);
         return 1;
     }
     const char * p_gguf = argv[1];
     const char * p_lora = argv[2];
     const char * p_out  = argv[3];
 
+    pack_iq2_init();
     q4_gguf_file_t g1;
     if (q4_gguf_open(&g1, p_gguf, 1) != 0) { fprintf(stderr, "open shard1 failed\n"); return 2; }
     load_loras(p_lora);
+
+    int mixed_mode = 0;
+    for (uint32_t i = 0; i < g1.n_tensors; ++i) {
+        if (strstr(g1.tensors[i].name, "_exps.") &&
+            (g1.tensors[i].type == Q4_GGML_IQ2_XS || g1.tensors[i].type == Q4_GGML_IQ2_S || g1.tensors[i].type == Q4_GGML_IQ3_XXS)) {
+            mixed_mode = 1;
+            break;
+        }
+    }
+    if (mixed_mode) printf("Detected mixed UD-IQ2_XXS MoE GGUF -> enabling layer-aware Q2_K/IQ2_XXS/Q1_0 packing!\n");
 
     HANDLE hf = CreateFileA(p_gguf, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
@@ -257,7 +399,7 @@ int main(int argc, char ** argv) {
 
     slab_writer_t sw;
     sw_init(&sw, fout);
-    sw.hdr.abliterated_heretic_v3 = 1;
+    sw.hdr.abliterated_heretic_v3 = (g_n_loras > 0) ? 1u : 0u;
     sw.hdr.eos_token_id     = g1.eos_token_id;
     sw.hdr.pad_token_id     = g1.pad_token_id;
     sw.hdr.ple_eos_token_id = g1.ple_eos_token_id;
@@ -311,9 +453,9 @@ int main(int argc, char ** argv) {
         }
 
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp.weight", il);       pack_f32(&sw, &g1, map1, nm, Q4_N_EMBD, Q4_N_EXPERTS, &L->ffn_gate_inp);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", il);      pack_moe_lossless(&sw, &g1, map1, nm, Q4_N_EMBD, Q4_N_FF_EXP, &L->ffn_gate_exps);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", il);        pack_moe_lossless(&sw, &g1, map1, nm, Q4_N_EMBD, Q4_N_FF_EXP, &L->ffn_up_exps);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", il);      pack_moe_lossless(&sw, &g1, map1, nm, Q4_N_FF_EXP, Q4_N_EMBD, &L->ffn_down_exps);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", il);      pack_moe_smart(&sw, &g1, map1, nm, il, 0, mixed_mode, Q4_N_EMBD, Q4_N_FF_EXP, &L->ffn_gate_exps);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", il);        pack_moe_smart(&sw, &g1, map1, nm, il, 0, mixed_mode, Q4_N_EMBD, Q4_N_FF_EXP, &L->ffn_up_exps);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", il);      pack_moe_smart(&sw, &g1, map1, nm, il, 1, mixed_mode, Q4_N_FF_EXP, Q4_N_EMBD, &L->ffn_down_exps);
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp_shexp.weight", il); pack_f32(&sw, &g1, map1, nm, Q4_N_EMBD, 1, &L->ffn_gate_inp_shexp);
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_shexp.weight", il);     pack_q4_64_slice(&sw, &g1, map1, nm, Q4_N_EMBD, 0, Q4_N_FF_SHEXP, &L->ffn_gate_shexp);
         snprintf(nm, sizeof(nm), "blk.%d.ffn_up_shexp.weight", il);       pack_q4_64_slice(&sw, &g1, map1, nm, Q4_N_EMBD, 0, Q4_N_FF_SHEXP, &L->ffn_up_shexp);

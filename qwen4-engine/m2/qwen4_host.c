@@ -359,51 +359,59 @@ static int engine_load(q4_engine_t * e, const char * q4hex_path, const char * pl
     fprintf(stderr, "[Qwen4-Hex81] 20.5B Engram UFS 4.1 stream ready (offset=%llu, type=%d, ZERO RAM)\n",
             (unsigned long long)e->ple_data_offset, e->ple_type);
 
-    // 3. Discover SM8850 nsp1000 domain & effective domain_id
-    e->domain_id = CDSP_DOMAIN_ID;
-    char dom_name[64] = "cdsp";
-    if (p_rsys_req) {
-        system_req_payload req; memset(&req, 0, sizeof(req));
-        req.id = FASTRPC_GET_DOMAINS;
-        req.sys.flags = DOMAINS_LIST_FLAGS_SET_TYPE(0, FASTRPC_NSP);
-        if (p_rsys_req(&req) == AEE_SUCCESS && req.sys.num_domains > 0) {
-            fastrpc_domain * doms = (fastrpc_domain *) calloc(req.sys.num_domains, sizeof(fastrpc_domain));
-            req.sys.domains = doms; req.sys.max_domains = req.sys.num_domains;
-            if (p_rsys_req(&req) == AEE_SUCCESS) {
-                for (int i = 0; i < req.sys.num_domains; ++i) {
-                    if (doms[i].type == FASTRPC_NSP && doms[i].status) {
-                        e->domain_id = doms[i].id;
-                        snprintf(dom_name, sizeof(dom_name), "%s", doms[i].name);
-                        break;
+    // 3. Discover SM8850 nsp1000 domain & set DSP lib path ONCE per process
+    // (Qualcomm libcdsprpc.so FASTRPC_SET_PATH aborts in scudo_realloc if called twice!)
+    static int s_dsp_env_ready = 0;
+    static int s_domain_id = CDSP_DOMAIN_ID;
+    static char s_dom_name[64] = "cdsp";
+    if (!s_dsp_env_ready) {
+        if (p_rsys_req) {
+            system_req_payload req; memset(&req, 0, sizeof(req));
+            req.id = FASTRPC_GET_DOMAINS;
+            req.sys.flags = DOMAINS_LIST_FLAGS_SET_TYPE(0, FASTRPC_NSP);
+            if (p_rsys_req(&req) == AEE_SUCCESS && req.sys.num_domains > 0) {
+                fastrpc_domain * doms = (fastrpc_domain *) calloc(req.sys.num_domains, sizeof(fastrpc_domain));
+                req.sys.domains = doms; req.sys.max_domains = req.sys.num_domains;
+                if (p_rsys_req(&req) == AEE_SUCCESS) {
+                    for (int i = 0; i < req.sys.num_domains; ++i) {
+                        if (doms[i].type == FASTRPC_NSP && doms[i].status) {
+                            s_domain_id = doms[i].id;
+                            snprintf(s_dom_name, sizeof(s_dom_name), "%s", doms[i].name);
+                            break;
+                        }
                     }
                 }
+                free(doms);
             }
-            free(doms);
         }
-    }
-    {
-        struct remote_rpc_effective_domain_id eff; memset(&eff, 0, sizeof(eff));
-        eff.domain_name = dom_name; eff.domain_name_len = strlen(dom_name); eff.session_id = 0;
-        if (p_rs_ctrl(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof(eff)) == AEE_SUCCESS) {
-            e->domain_id = eff.effective_domain_id;
+        {
+            struct remote_rpc_effective_domain_id eff; memset(&eff, 0, sizeof(eff));
+            eff.domain_name = s_dom_name; eff.domain_name_len = strlen(s_dom_name); eff.session_id = 0;
+            if (p_rs_ctrl(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof(eff)) == AEE_SUCCESS) {
+                s_domain_id = eff.effective_domain_id;
+            }
         }
+        {
+            char full_dsp_path[1024];
+            snprintf(full_dsp_path, sizeof(full_dsp_path),
+                     "%s;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp", skel_dir);
+            setenv("ADSP_LIBRARY_PATH", full_dsp_path, 1);
+            setenv("CDSP_LIBRARY_PATH", full_dsp_path, 1);
+            /* Note: Do NOT call FASTRPC_MANAGE_DSP_LIBRARY_PATH (FASTRPC_SET_PATH); on SM8850
+             * libcdsprpc.so!domain_deinit frees its internal path pointer without nulling it,
+             * causing scudo double-free/realloc SIGABRT on reload or second close. ADSP_LIBRARY_PATH
+             * + absolute file:/// URI works cleanly across unlimited reloads. */
+        }
+        {
+            struct remote_rpc_control_unsigned_module u; memset(&u, 0, sizeof(u));
+            u.domain = s_domain_id; u.enable = 1;
+            p_rs_ctrl(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof(u));
+        }
+        s_dsp_env_ready = 1;
     }
-    {
-        char full_dsp_path[1024];
-        snprintf(full_dsp_path, sizeof(full_dsp_path),
-                 "%s;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp", skel_dir);
-        setenv("ADSP_LIBRARY_PATH", full_dsp_path, 1);
-        setenv("CDSP_LIBRARY_PATH", full_dsp_path, 1);
-        fastrpc_manage_dsp_lib_path lp; memset(&lp, 0, sizeof(lp));
-        lp.effec_domain_id = e->domain_id; lp.type = FASTRPC_SET_PATH;
-        lp.path = full_dsp_path; lp.pathlen = strlen(full_dsp_path) + 1;
-        p_rs_ctrl(FASTRPC_MANAGE_DSP_LIBRARY_PATH, &lp, sizeof(lp));
-    }
-    {
-        struct remote_rpc_control_unsigned_module u; memset(&u, 0, sizeof(u));
-        u.domain = e->domain_id; u.enable = 1;
-        p_rs_ctrl(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof(u));
-    }
+    e->domain_id = s_domain_id;
+    char dom_name[64];
+    snprintf(dom_name, sizeof(dom_name), "%s", s_dom_name);
 
     // 4. Open Hexagon v81 DSP session
     char mod_uri[512], sess_uri[768];
@@ -422,9 +430,9 @@ static int engine_load(q4_engine_t * e, const char * q4hex_path, const char * pl
     }
     if (err != AEE_SUCCESS) { fprintf(stderr, "FATAL: qwen4_dsp_open err=0x%x\n", (unsigned)err); return -8; }
 
-    // 5. Allocate 32-bit RPCMEM buffers: IO packet, 160 MiB State buffer, Header copy
+    // 5. Allocate 32-bit RPCMEM buffers: IO packet, 192 MiB State buffer, Header copy
     e->io_sz    = (sizeof(q4hex_step_io_t) + 4095u) & ~4095u;
-    e->state_sz = 160ULL * 1024ULL * 1024ULL;
+    e->state_sz = 192ULL * 1024ULL * 1024ULL;
     size_t hdr_sz = (sizeof(q4hex_header_t) + 4095u) & ~4095u;
 
     e->io        = (q4hex_step_io_t *) rpc_alloc(e->io_sz);
@@ -460,6 +468,10 @@ static int engine_load(q4_engine_t * e, const char * q4hex_path, const char * pl
     //    Includes 1x transient ENOMEM retry (gives Android time to reclaim background cache) + clean leak-free error path!
     uint64_t total_loaded = 0;
     for (uint32_t s = 0; s < e->hdr.n_slabs; ++s) {
+        if (e->gen_abort || e->stop_flag) {
+            fprintf(stderr, "[Qwen4-Hex81] Load aborted at slab %u/%u\n", s, e->hdr.n_slabs);
+            return -14;
+        }
         size_t sz = (size_t) e->hdr.slab_sizes[s];
         off_t foff = (off_t) e->hdr.slab_file_offsets[s];
         void * buf = NULL;
@@ -528,7 +540,7 @@ static int engine_load(q4_engine_t * e, const char * q4hex_path, const char * pl
         e->n_mapped_slabs = s + 1;
         posix_fadvise(e->fd_q4hex, foff, (off_t)sz, POSIX_FADV_DONTNEED);
         total_loaded += sz;
-        if (s < 10 || (s + 1) % 7 == 0 || s + 1 == e->hdr.n_slabs) {
+        if (s < 10 || (s + 1) % 5 == 0 || (s + 1) % 7 == 0 || s + 1 == e->hdr.n_slabs) {
             fprintf(stderr, "[Qwen4-Hex81] Mapped %u/%u slabs (%.2f GiB, map_sz=%zu, dsp_va=0x%llx)\n",
                     s + 1, e->hdr.n_slabs, (double)total_loaded / (1024.0*1024.0*1024.0), map_sz, (unsigned long long)dsp_va);
         }
@@ -563,26 +575,37 @@ static void engine_unload(q4_engine_t * e) {
     }
     if (e->dsp_h) {
         qwen4_dsp_shutdown(e->dsp_h);
-        qwen4_dsp_close(e->dsp_h);
-        e->dsp_h = 0;
     }
     for (uint32_t s = 0; s < e->n_mapped_slabs; ++s) {
         if (e->slabs[s]) {
-            p_fastrpc_munmap(e->domain_id, e->slab_fds[s], e->slabs[s], e->slab_szs[s]);
+            int uerr = p_fastrpc_munmap(e->domain_id, e->slab_fds[s], e->slabs[s], e->slab_szs[s]);
+            if (uerr != 0) {
+                fprintf(stderr, "[Qwen4-Hex81] warn: fastrpc_munmap slab[%u] err=0x%x\n", s, (unsigned)uerr);
+            }
             p_rpcmem_free(e->slabs[s]);
             e->slabs[s] = NULL;
         }
     }
     e->n_mapped_slabs = 0;
     if (e->state_buf) {
-        p_fastrpc_munmap(e->domain_id, e->state_fd, e->state_buf, e->state_sz);
+        int uerr = p_fastrpc_munmap(e->domain_id, e->state_fd, e->state_buf, e->state_sz);
+        if (uerr != 0) {
+            fprintf(stderr, "[Qwen4-Hex81] warn: fastrpc_munmap state_buf err=0x%x\n", (unsigned)uerr);
+        }
         p_rpcmem_free(e->state_buf);
         e->state_buf = NULL;
     }
     if (e->io) {
-        p_fastrpc_munmap(e->domain_id, e->io_fd, e->io, e->io_sz);
+        int uerr = p_fastrpc_munmap(e->domain_id, e->io_fd, e->io, e->io_sz);
+        if (uerr != 0) {
+            fprintf(stderr, "[Qwen4-Hex81] warn: fastrpc_munmap io err=0x%x\n", (unsigned)uerr);
+        }
         p_rpcmem_free(e->io);
         e->io = NULL;
+    }
+    if (e->dsp_h) {
+        qwen4_dsp_close(e->dsp_h);
+        e->dsp_h = 0;
     }
     if (e->df2_mmap)      { munmap((void *)e->df2_mmap, e->df2_mmap_sz); e->df2_mmap = NULL; e->df2_mmap_sz = 0; }
     if (e->fd_df2 >= 0)   { close(e->fd_df2);   e->fd_df2   = -1; }
@@ -848,11 +871,11 @@ static inline int pen_detect_loop(const q4_pen_ctx_t * p, int min_pos) {
     int len = p->n_hist - min_pos;
     if (len < 24) return 0;
     int max_p = len / 3;
-    if (max_p > 64) max_p = 64;
+    if (max_p > 192) max_p = 192;
     for (int period = 1; period <= max_p; ++period) {
         int m = 0;
         int max_m = len - period;
-        if (max_m > 192) max_m = 192;
+        if (max_m > 384) max_m = 384;
         while (m < max_m && p->hist[p->n_hist - 1 - m] == p->hist[p->n_hist - 1 - m - period]) {
             m++;
         }
@@ -861,11 +884,11 @@ static inline int pen_detect_loop(const q4_pen_ctx_t * p, int min_pos) {
         if (period >= 5 && m >= period * 2 && m >= 24) return 1;
     }
     // Catch slightly-mutating formula/phrase loops where exact periodicity breaks on 1-2 mutated tokens:
-    // 1) 8-token n-gram near the tail appearing >= 4 non-overlapping times within the last 112 tokens
+    // 1) 8-token n-gram near the tail appearing >= 4 non-overlapping times within the last 256 tokens
     if (len >= 32) {
-        int win = len < 112 ? len : 112;
+        int win = len < 256 ? len : 256;
         int w_start = p->n_hist - win;
-        for (int off = 0; off <= 8; off += 8) {
+        for (int off = 0; off <= 16; off += 8) {
             int needle = p->n_hist - 8 - off;
             if (needle < w_start) break;
             int hits = 0;
@@ -884,9 +907,9 @@ static inline int pen_detect_loop(const q4_pen_ctx_t * p, int min_pos) {
             }
         }
     }
-    // 2) Tail 6-token n-gram appearing >= 5 non-overlapping times within the last 72 tokens
+    // 2) Tail 6-token n-gram appearing >= 5 non-overlapping times within the last 128 tokens
     if (len >= 30) {
-        int win = len < 72 ? len : 72;
+        int win = len < 128 ? len : 128;
         int w_start = p->n_hist - win;
         int needle = p->n_hist - 6;
         int hits = 0;

@@ -49,9 +49,14 @@ public final class NativeMarkdownView extends LinearLayout {
         void onNewChat();
     }
 
+    public interface ArtifactHandler {
+        void onPreviewArtifact(String lang, String code);
+    }
+
     private final ThemePalette pal;
     private final CopyHandler copyHandler;
     private final AlertActions alertActions;
+    private final ArtifactHandler artifactHandler;
 
     // Live prefill progress section (shown during long prefill so UI never feels frozen!)
     private LinearLayout prefillWrap;
@@ -106,7 +111,10 @@ public final class NativeMarkdownView extends LinearLayout {
         View root;
         TextView bodyTv;
         TextView langTv;
+        View previewBtn;
+        View bottomPreviewBar;
         final String[] codeHolder = new String[]{""};
+        final String[] langHolder = new String[]{""};
     }
 
     private static final Set<String> CODE_KEYWORDS = new HashSet<>(Arrays.asList(
@@ -121,13 +129,43 @@ public final class NativeMarkdownView extends LinearLayout {
             "SELECT", "FROM", "WHERE", "JOIN", "GROUP", "ORDER", "INSERT", "UPDATE", "DELETE", "CREATE"
     ));
 
-    public NativeMarkdownView(Context ctx, ThemePalette pal, CopyHandler copyHandler, AlertActions alertActions) {
+    public NativeMarkdownView(Context ctx, ThemePalette pal, CopyHandler copyHandler,
+                              AlertActions alertActions, ArtifactHandler artifactHandler) {
         super(ctx);
         this.pal = pal;
         this.copyHandler = copyHandler;
         this.alertActions = alertActions;
+        this.artifactHandler = artifactHandler;
         setOrientation(VERTICAL);
         setLayoutParams(new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    public static boolean isPreviewableArtifact(String lang, String code) {
+        if (code == null) return false;
+        String c = code.trim().toLowerCase(Locale.US);
+        if (c.isEmpty()) return false;
+        String l = (lang != null) ? lang.trim().toLowerCase(Locale.US) : "";
+        if (l.equals("html") || l.equals("htm") || l.equals("xhtml")
+                || l.equals("svg") || l.equals("image/svg+xml")) {
+            return c.contains("<");
+        }
+        if (l.isEmpty() || l.equals("code") || l.equals("xml") || l.equals("txt")) {
+            return c.startsWith("<!doctype html")
+                    || c.startsWith("<html")
+                    || c.startsWith("<svg")
+                    || (c.contains("<html") && c.contains("</html>"))
+                    || (c.contains("<svg") && c.contains("</svg>"));
+        }
+        return false;
+    }
+
+    private static int countLines(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        int lines = 1;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '\n') lines++;
+        }
+        return lines;
     }
 
     private int dp(int v) {
@@ -618,10 +656,18 @@ public final class NativeMarkdownView extends LinearLayout {
                     }
                     if (blk.type == BLK_CODE && slot.bodyTv != null) {
                         slot.raw = blk.raw;
+                        slot.langHolder[0] = blk.lang;
                         slot.codeHolder[0] = blk.text;
                         if (slot.langTv != null) {
                             String l = blk.lang.isEmpty() ? "code" : blk.lang;
                             if (!l.contentEquals(slot.langTv.getText())) slot.langTv.setText(l);
+                        }
+                        boolean canPrev = artifactHandler != null && isPreviewableArtifact(blk.lang, blk.text);
+                        if (slot.previewBtn != null) {
+                            slot.previewBtn.setVisibility(canPrev ? VISIBLE : GONE);
+                        }
+                        if (slot.bottomPreviewBar != null) {
+                            slot.bottomPreviewBar.setVisibility((canPrev && countLines(blk.text) >= 8) ? VISIBLE : GONE);
                         }
                         slot.bodyTv.setText(highlightCode(blk.text, blk.lang));
                         continue;
@@ -864,7 +910,9 @@ public final class NativeMarkdownView extends LinearLayout {
         }
 
         if (blk.type == BLK_CODE) {
+            slot.langHolder[0] = blk.lang;
             slot.codeHolder[0] = blk.text;
+            boolean canPrev = artifactHandler != null && isPreviewableArtifact(blk.lang, blk.text);
             LinearLayout box = new LinearLayout(ctx);
             box.setOrientation(VERTICAL);
             box.setBackground(rounded(pal.surfaceCode, pal.divider, dp(1), 12));
@@ -882,6 +930,30 @@ public final class NativeMarkdownView extends LinearLayout {
             langTv.setTextSize(12f);
             langTv.setTypeface(Typeface.MONOSPACE);
             hdr.addView(langTv, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout previewBtn = new LinearLayout(ctx);
+            previewBtn.setOrientation(HORIZONTAL);
+            previewBtn.setGravity(Gravity.CENTER_VERTICAL);
+            previewBtn.setPadding(dp(9), dp(3), dp(10), dp(3));
+            previewBtn.setBackground(rounded(pal.accentBg, 0, 0, 99));
+            ImageView pvIc = new ImageView(ctx);
+            pvIc.setImageDrawable(Icons.of(Icons.Kind.PLAY, pal.accentFg, dp(11)));
+            LayoutParams pvIcLp = new LayoutParams(dp(11), dp(11));
+            pvIcLp.rightMargin = dp(4);
+            previewBtn.addView(pvIc, pvIcLp);
+            TextView pvTv = new TextView(ctx);
+            pvTv.setText("预览");
+            pvTv.setTextColor(pal.accentFg);
+            pvTv.setTextSize(12f);
+            pvTv.setTypeface(null, Typeface.BOLD);
+            previewBtn.addView(pvTv);
+            previewBtn.setOnClickListener(v -> {
+                if (artifactHandler != null) artifactHandler.onPreviewArtifact(slot.langHolder[0], slot.codeHolder[0]);
+            });
+            previewBtn.setVisibility(canPrev ? VISIBLE : GONE);
+            LayoutParams pvLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            pvLp.rightMargin = dp(6);
+            hdr.addView(previewBtn, pvLp);
 
             LinearLayout cpBtn = new LinearLayout(ctx);
             cpBtn.setOrientation(HORIZONTAL);
@@ -932,6 +1004,39 @@ public final class NativeMarkdownView extends LinearLayout {
             hsv.addView(codeTv);
             box.addView(hsv);
 
+            LinearLayout bottomPreviewBar = new LinearLayout(ctx);
+            bottomPreviewBar.setOrientation(VERTICAL);
+            View bDiv = new View(ctx);
+            bDiv.setBackgroundColor(pal.divider);
+            bottomPreviewBar.addView(bDiv, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+            LinearLayout bRow = new LinearLayout(ctx);
+            bRow.setOrientation(HORIZONTAL);
+            bRow.setGravity(Gravity.CENTER_VERTICAL);
+            bRow.setBackgroundColor(pal.codeHeader);
+            bRow.setPadding(dp(12), dp(8), dp(12), dp(8));
+            ImageView bpIc = new ImageView(ctx);
+            bpIc.setImageDrawable(Icons.of(Icons.Kind.PLAY, pal.textPrimary, dp(12)));
+            LayoutParams bpIcLp = new LayoutParams(dp(12), dp(12));
+            bpIcLp.rightMargin = dp(6);
+            bRow.addView(bpIc, bpIcLp);
+            TextView bpTitle = new TextView(ctx);
+            bpTitle.setText("打开 HTML/SVG 实时预览");
+            bpTitle.setTextColor(pal.textPrimary);
+            bpTitle.setTextSize(12.5f);
+            bpTitle.setTypeface(null, Typeface.BOLD);
+            bRow.addView(bpTitle, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView bpTag = new TextView(ctx);
+            bpTag.setText("离线沙箱 →");
+            bpTag.setTextColor(pal.textMuted);
+            bpTag.setTextSize(11.5f);
+            bRow.addView(bpTag);
+            bottomPreviewBar.addView(bRow);
+            bottomPreviewBar.setOnClickListener(v -> {
+                if (artifactHandler != null) artifactHandler.onPreviewArtifact(slot.langHolder[0], slot.codeHolder[0]);
+            });
+            bottomPreviewBar.setVisibility((canPrev && countLines(blk.text) >= 8) ? VISIBLE : GONE);
+            box.addView(bottomPreviewBar);
+
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = dp(hasPrev ? 6 : 2);
             lp.bottomMargin = dp(10);
@@ -939,6 +1044,8 @@ public final class NativeMarkdownView extends LinearLayout {
             slot.root = box;
             slot.langTv = langTv;
             slot.bodyTv = codeTv;
+            slot.previewBtn = previewBtn;
+            slot.bottomPreviewBar = bottomPreviewBar;
             return slot;
         }
 

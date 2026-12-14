@@ -42,15 +42,20 @@ static long read_mem_available_kb(void) {
 
 static void *watchdog_thread(void *arg) {
     (void)arg;
+    int low_streak = 0;
     while (g_watchdog_running) {
         long avail = read_mem_available_kb();
-        if (avail < 800000L) {
-            fprintf(stderr, "[WATCHDOG] EMERGENCY EXIT: MemAvailable=%ld kB < 800000 kB (800 MB)\n", avail);
-            fflush(stderr);
-            qwen4_native_abort();
-            qwen4_native_unload();
-            usleep(200000);
-            _exit(137);
+        if (avail < 450000L) {
+            if (++low_streak >= 3) {
+                fprintf(stderr, "[WATCHDOG] EMERGENCY EXIT: MemAvailable=%ld kB < 450000 kB (450 MB) for 3s\n", avail);
+                fflush(stderr);
+                qwen4_native_abort();
+                qwen4_native_unload();
+                usleep(200000);
+                _exit(137);
+            }
+        } else {
+            low_streak = 0;
         }
         sleep(1);
     }
@@ -130,7 +135,7 @@ Java_com_qwen4_local_EngineService_nativeLoadEngine(
     setvbuf(stderr, NULL, _IONBF, 0);
 
     fprintf(stderr, "[JNI] Loading bare-metal Hexagon v81 HMX engine (DIRECT JNI, ZERO HTTP, ZERO WebView)\n");
-    fprintf(stderr, "[JNI] MemAvailable=%ld kB (OOM watchdog < 800000 kB / 800 MB)\n", read_mem_available_kb());
+    fprintf(stderr, "[JNI] MemAvailable=%ld kB (OOM watchdog < 450000 kB / 450 MB, 3s streak)\n", read_mem_available_kb());
     fprintf(stderr, "[JNI] q4hex=%s\n[JNI] ple=%s\n[JNI] df2=%s\n[JNI] libDir=%s ndraft=%d\n",
             q4hex, ple, (df2 && df2[0]) ? df2 : "(disabled)", libDir, (int)nDraft);
 
@@ -158,6 +163,7 @@ Java_com_qwen4_local_EngineService_nativeUnloadEngine(JNIEnv *env, jclass clazz)
     (void)env; (void)clazz;
     g_watchdog_running = 0;
     qwen4_native_unload();
+    fprintf(stderr, "[JNI] After unload MemAvailable=%ld kB\n", read_mem_available_kb());
 }
 
 JNIEXPORT void JNICALL

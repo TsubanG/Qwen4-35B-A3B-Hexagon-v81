@@ -66,11 +66,11 @@ public final class ChatStore {
         public float temperature = 1.00f;
         public float topP = 0.95f;
         public int topK = 20;
-        public float presencePenalty = 0.00f;
+        public float presencePenalty = 0.60f;
         public float repeatPenalty = 1.00f;
         public int maxTokens = 2048;
         public boolean customSampling = false;
-        public int recipeVer = 2;
+        public int recipeVer = 3;
         public int themeMode = 0; // 0=Auto, 1=Light, 2=Dark
 
         public void resetDefaults() {
@@ -79,9 +79,10 @@ public final class ChatStore {
         }
 
         /**
-         * Apply exact official Qwen4-35B-A3B model card + GGUF sampling recipe for the given thinking depth:
+         * Apply official Qwen4-35B-A3B sampling recipe for the given thinking depth
+         * (with Thinking-ON Presence=0.60 default to suppress DeltaNet/2-bit repetition loops):
          * - Thinking OFF (off):             T=0.70, Top-P=0.80, Top-K=20, Pres=1.50, Rep=1.00, Max=2048
-         * - Thinking ON (low/high/xhigh):   T=1.00, Top-P=0.95, Top-K=20, Pres=0.00, Rep=1.00, Max=2048..3584
+         * - Thinking ON (low/high/xhigh):   T=1.00, Top-P=0.95, Top-K=20, Pres=0.60, Rep=1.00, Max=2048..3584
          */
         public void applyOfficialRecipe(int newBudget) {
             this.reasoningBudget = newBudget;
@@ -96,14 +97,14 @@ public final class ChatStore {
                 this.temperature     = 1.00f;
                 this.topP            = 0.95f;
                 this.topK            = 20;
-                this.presencePenalty = 0.00f;
+                this.presencePenalty = 0.60f;
                 this.repeatPenalty   = 1.00f;
                 if (newBudget < 0)       this.maxTokens = 3584;
                 else if (newBudget > 512) this.maxTokens = 3072;
                 else                      this.maxTokens = 2048;
             }
             this.customSampling = false;
-            this.recipeVer = 2;
+            this.recipeVer = 3;
         }
 
         public void applyBudget(int newBudget) {
@@ -382,17 +383,18 @@ public final class ChatStore {
                     settings.reasoningBudget = s.optInt("reasoningBudget", 512);
                     settings.themeMode       = s.optInt("themeMode", 0);
                     int rVer                 = s.optInt("recipeVer", 1);
-                    if (rVer < 2) {
-                        // Migrate legacy defaults cleanly to official Qwen4-35B-A3B recipe for current depth!
+                    boolean cust             = s.optBoolean("customSampling", false);
+                    if (rVer < 2 || (rVer < 3 && !cust)) {
+                        // Migrate legacy defaults cleanly to updated Qwen4-35B-A3B recipe (Pres=0.60 for Thinking ON)!
                         settings.applyOfficialRecipe(settings.reasoningBudget);
                     } else {
                         settings.temperature     = (float) s.optDouble("temperature", 1.00);
                         settings.topP            = (float) s.optDouble("topP", 0.95);
                         settings.topK            = s.optInt("topK", 20);
-                        settings.presencePenalty = (float) s.optDouble("presencePenalty", 0.00);
+                        settings.presencePenalty = (float) s.optDouble("presencePenalty", settings.reasoningBudget == 0 ? 1.50 : 0.60);
                         settings.repeatPenalty   = (float) s.optDouble("repeatPenalty", 1.00);
                         settings.maxTokens       = s.optInt("maxTokens", 2048);
-                        settings.customSampling  = s.optBoolean("customSampling", false);
+                        settings.customSampling  = cust;
                         settings.recipeVer       = rVer;
                     }
                 }
